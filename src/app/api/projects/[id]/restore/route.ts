@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { getAuthenticatedSupabase } from "@/lib/supabase/server";
+import {
+  authErrorResponse,
+  getActiveAuthenticatedContext,
+} from "@/lib/auth/server-auth";
 import { restoreProjectVersionRpc } from "@/lib/db/projects";
 
 export const runtime = "nodejs";
@@ -17,12 +20,9 @@ export async function POST(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
-    const { supabase, user } = await getAuthenticatedSupabase(request);
-    if (!user) {
-      return NextResponse.json(
-        { code: "UNAUTHORIZED", message: "请先建立访客会话。" },
-        { status: 401 }
-      );
+    const auth = await getActiveAuthenticatedContext(request);
+    if (!auth.ok) {
+      return authErrorResponse(auth);
     }
 
     const { id } = await context.params;
@@ -43,7 +43,7 @@ export async function POST(
     }
 
     const res = await restoreProjectVersionRpc(
-      supabase,
+      auth.supabase,
       id,
       parsed.data.targetVersionId
     );

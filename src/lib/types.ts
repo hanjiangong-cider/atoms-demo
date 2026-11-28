@@ -107,3 +107,52 @@ export interface RunStreamEventData {
   errorMessage?: string | null;
   quota?: QuotaStatus;
 }
+
+export type AccountRole = "user" | "admin";
+export type AccountStatus = "active" | "disabled";
+
+export interface UserProfileRecord {
+  id: string;
+  email: string | null;
+  is_anonymous: boolean;
+  email_confirmed_at: string | null;
+  role: AccountRole;
+  status: AccountStatus;
+  disabled_at: string | null;
+  disabled_by: string | null;
+  disabled_reason: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CurrentAccountInfo {
+  id: string;
+  email: string | null;
+  pendingEmail: string | null;
+  isAnonymous: boolean;
+  emailVerified: boolean;
+  role: AccountRole;
+  status: AccountStatus;
+  disabledReason: string | null;
+  createdAt: string;
+}
+
+export interface AdminAuditLogRecord {
+  id: string;
+  actor_id: string | null;
+  actor_email: string | null;
+  target_user_id: string;
+  target_email: string | null;
+  action: "disable_user" | "restore_user" | "bootstrap_admin";
+  reason: string | null;
+  metadata: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface AdminUsersListResponse {
+  users: UserProfileRecord[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}

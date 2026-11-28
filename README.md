@@ -54,12 +54,18 @@ Supabase Anonymous Auth + Postgres + RLS + 事务 RPC
 
 | 变量名 | 用途 |
 | --- | --- |
-| `SUPABASE_ACCESS_TOKEN` | Supabase Management API 令牌，供 `npm run db:migrate` 执行迁移使用，非公开 key |
+| `SUPABASE_ACCESS_TOKEN` | Supabase Management API 令牌，供 `npm run db:migrate` 与 `npm run auth:configure` 使用，非公开 key |
 | `NEXT_PUBLIC_SUPABASE_URL` | Supabase 项目 URL（如 `https://<ref>.supabase.co`） |
 | `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Supabase 公开 Publishable / Anon Key（配合 RLS 使用） |
+| `SUPABASE_SECRET_KEY` | 仅服务端使用的 Supabase Secret / Service Role 密钥（用于 `/admin` 与账号状态校验，绝不暴露至浏览器） |
+| `NEXT_PUBLIC_APP_URL` | 站点规范访问地址（如 `https://atoms-demo-eta-virid.vercel.app`），用于认证回调白名单 |
 | `MODEL_BASE_URL` | OpenAI 兼容模型服务基础地址（需支持流式工具调用） |
 | `MODEL_API_KEY` | 服务端模型访问密钥（仅服务端读取，绝不下发至浏览器或 Sandpack） |
 | `MODEL_ID` | 模型 ID |
+| `RESEND_API_KEY` | Resend 服务端发件密钥（仅用于配置 Supabase Custom SMTP，正式配置前务必轮换任何曾暴露的密钥） |
+| `RESEND_FROM_EMAIL` | 已在 Resend 完成域名验证的发件地址（如 `noreply@yourdomain.com`） |
+| `RESEND_FROM_NAME` | 发件人显示名（默认 `Atoms Demo`） |
+| `ADMIN_BOOTSTRAP_EMAIL` | 受控初始化首位管理员的目标已验证邮箱（默认留空，不自动赋权任意用户） |
 | `VERCEL_SIGNING_KEY` | 按外部约定保留，不作为 Vercel 部署 API token |
 
 > **安全说明**：`.env.local` 已被 `.gitignore` 忽略；服务端日志只记录脱敏元信息，不输出任何密钥或完整用户代码。
@@ -74,15 +80,43 @@ Supabase Anonymous Auth + Postgres + RLS + 事务 RPC
 npm ci
 ```
 
-### 3.2 应用数据库迁移（需在 Supabase 开启 Anonymous Auth）
+### 3.2 应用数据库迁移（需在 Supabase 开启 Anonymous Auth 与 Email Auth）
 
-仓库迁移文件位于 [supabase/migrations/0001_atoms_demo.sql](./supabase/migrations/0001_atoms_demo.sql)。配置好 `SUPABASE_ACCESS_TOKEN` 与 `NEXT_PUBLIC_SUPABASE_URL` 后执行：
+仓库迁移文件位于 [supabase/migrations/0001_atoms_demo.sql](./supabase/migrations/0001_atoms_demo.sql)（第一阶段核心表与事务 RPC）及 [supabase/migrations/0002_auth_accounts_and_admin.sql](./supabase/migrations/0002_auth_accounts_and_admin.sql)（第二阶段 `user_profiles`、`admin_audit_logs`、自动同步触发器与停用账号 RLS 校验）。配置好 `SUPABASE_ACCESS_TOKEN` 与 `NEXT_PUBLIC_SUPABASE_URL` 后执行：
 
 ```bash
 npm run db:migrate
 ```
 
-也可直接将 `supabase/migrations/0001_atoms_demo.sql` 粘贴至 Supabase SQL Editor 或使用 `supabase db push` 执行，并确保在 Supabase Authentication → Providers 中启用 **Anonymous Sign-Ins**。
+也可直接将上述两个迁移 SQL 按序粘贴至 Supabase SQL Editor 执行，并确保在 Supabase Authentication → Providers 中启用 **Email**（关闭自动确认 `mailer_autoconfirm=false`）与 **Anonymous Sign-Ins**。
+
+### 3.2.1 认证邮件（Resend Custom SMTP）与允许回调地址配置
+
+在 `.env.local` 中配置全新的（轮换后的）`RESEND_API_KEY`、已完成域名验证的 `RESEND_FROM_EMAIL`、`RESEND_FROM_NAME` 与 `NEXT_PUBLIC_APP_URL` 后，运行：
+
+```bash
+npm run auth:configure
+```
+
+该脚本通过 Supabase Management API 配置：
+- **Custom SMTP（Resend）**：Host `smtp.resend.com`、Port `465`、Username `resend`、Password `RESEND_API_KEY`、Sender `RESEND_FROM_EMAIL`。
+- **允许的回调地址白名单（`uri_allow_list`）**：`https://atoms-demo-eta-virid.vercel.app/**`、`https://atoms-demo-*.vercel.app/**`、`http://localhost:3000/**`、`http://127.0.0.1:3000/**`、`http://127.0.0.1:3100/**` 及 `NEXT_PUBLIC_APP_URL/**`。
+- 服务端 `/auth/callback` 同时执行严格路径与来源白名单校验，拒绝任何外部开放重定向。
+
+### 3.2.2 首位管理员受控初始化
+
+系统默认将所有新注册与访客账号设为普通用户（`role = 'user'`），绝不自动向任意用户赋权。初始化首位管理员步骤：
+
+1. 使用目标邮箱注册账号并完成邮箱验证（确保非匿名且 `email_confirmed_at` 非空）。
+2. 在本地（已配置 `NEXT_PUBLIC_SUPABASE_URL` 与 `SUPABASE_SECRET_KEY`）执行受控提权脚本：
+
+```bash
+npm run admin:bootstrap -- --email your-verified-admin@example.com
+# 或先在 .env.local 设置 ADMIN_BOOTSTRAP_EMAIL 后执行：
+npm run admin:bootstrap
+```
+
+脚本仅提升该精确匹配的已验证非匿名邮箱为 `admin`，并在 `admin_audit_logs` 写入 `bootstrap_admin` 审计记录。访问 `/admin` 与 `/api/admin/*` 时，服务端每次请求均校验登录态、启用状态与 `role === 'admin'`。
 
 ### 3.3 本地开发与生产构建
 
@@ -98,24 +132,26 @@ npm run build
 npm run start
 ```
 
-### 3.4 定向测试（工具校验、Agent 循环夹具、真实 Supabase 事务与 RLS 隔离）
+### 3.4 定向测试（工具校验、Agent 夹具、Supabase 事务/RLS 与第二阶段认证/后台）
 
 ```bash
-# 运行全部 Vitest 定向测试（单元 + 真实 Supabase 集成测试）
+# 运行全部 Vitest 定向测试（5 个套件 / 15 项测试：第一阶段 + 第二阶段）
 npm test
 
 # 或分开执行：
-npm run test:unit   # 工具输入校验（路径/大小/导入/AST）+ Agent 工具循环夹具（步骤上限/自修复/失败保留）
-npm run test:db     # 真实 Supabase Anonymous Auth、事务保存与恢复、并发、幂等、版本冲突、20次限额与双访客 RLS 隔离
+npm run test:unit   # 工具校验 + Agent 循环夹具 + 认证回调白名单/错误文案单测
+npm run test:db     # 真实 Supabase 第一阶段事务/并发/幂等/隔离 + 第二阶段注册验证/重置/访客升级/停用恢复/RLS
 ```
 
-### 3.5 浏览器端到端验收测试（覆盖 8 项验收标准）
+### 3.5 浏览器端到端验收测试（覆盖第一阶段 8 项回归 + 第二阶段全部验收）
 
-端到端测试会自动拉起本地 OpenAI 兼容 SSE 模型夹具服务（`tests/helpers/fixture-model-server.mjs`）与已构建的 Next.js 服务（端口 `3100`），通过真实 Chrome 浏览器、真实 Supabase 后端与真实 Sandpack 沙箱逐项验证全部 8 项验收标准：
+端到端测试会自动拉起本地 OpenAI 兼容 SSE 模型夹具服务（`tests/helpers/fixture-model-server.mjs`）与已构建的 Next.js 服务（端口 `3100`），通过真实 Chrome 浏览器、真实 Supabase 后端与真实 Sandpack 沙箱运行：
+- `tests/e2e/workbench.spec.ts`：第一阶段 8 项验收 + 项目切换/缓存/延迟恢复回归
+- `tests/e2e/phase2-auth-admin.spec.ts`：开放重定向防御、邮箱验证/登录/刷新/退出/重置密码与链接复用报错、访客原地升级（保留 UID 与原项目）及已有邮箱冲突保护、双普通账号隔离、`/admin` 权限拒绝、搜索、停用/恢复与审计记录
 
 ```bash
 npm run build
-npm run test:e2e
+CI=1 npm run test:e2e
 ```
 
 若本机未安装 Chrome，可通过 `npx playwright install chromium` 安装后以 `PLAYWRIGHT_USE_BUNDLED_CHROMIUM=1 npm run test:e2e` 运行。如需重新采集演示截图到 `docs/demo/`，执行：

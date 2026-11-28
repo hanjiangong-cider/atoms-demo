@@ -5,7 +5,10 @@ import {
   type ModelMessage,
 } from "ai";
 import { z } from "zod";
-import { getAuthenticatedSupabase } from "@/lib/supabase/server";
+import {
+  authErrorResponse,
+  getActiveAuthenticatedContext,
+} from "@/lib/auth/server-auth";
 import {
   commitGenerationVersionRpc,
   finishGenerationRunRpc,
@@ -102,13 +105,11 @@ export async function POST(
 ) {
   const startedAt = Date.now();
   try {
-    const { supabase, user } = await getAuthenticatedSupabase(request);
-    if (!user) {
-      return NextResponse.json(
-        { code: "UNAUTHORIZED", message: "请先建立访客会话。" },
-        { status: 401 }
-      );
+    const auth = await getActiveAuthenticatedContext(request);
+    if (!auth.ok) {
+      return authErrorResponse(auth);
     }
+    const { supabase, user } = auth;
 
     const { id: projectId } = await context.params;
     if (!UUID_REGEX.test(projectId)) {

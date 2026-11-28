@@ -1,5 +1,8 @@
 import { NextResponse } from "next/server";
-import { getAuthenticatedSupabase } from "@/lib/supabase/server";
+import {
+  authErrorResponse,
+  getActiveAuthenticatedContext,
+} from "@/lib/auth/server-auth";
 import { getProjectDetail } from "@/lib/db/projects";
 
 export const runtime = "nodejs";
@@ -12,12 +15,9 @@ export async function GET(
   context: { params: Promise<{ id: string }> }
 ) {
   try {
-    const { supabase, user } = await getAuthenticatedSupabase(request);
-    if (!user) {
-      return NextResponse.json(
-        { code: "UNAUTHORIZED", message: "请先建立访客会话。" },
-        { status: 401 }
-      );
+    const auth = await getActiveAuthenticatedContext(request);
+    if (!auth.ok) {
+      return authErrorResponse(auth);
     }
 
     const { id } = await context.params;
@@ -28,7 +28,7 @@ export async function GET(
       );
     }
 
-    const detail = await getProjectDetail(supabase, id, user.id);
+    const detail = await getProjectDetail(auth.supabase, id, auth.user.id);
     if (!detail) {
       return NextResponse.json(
         { code: "PROJECT_NOT_FOUND", message: "项目不存在或无权访问。" },

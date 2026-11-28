@@ -1,18 +1,28 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
 import {
   AlertTriangle,
+  Ban,
   CheckCircle2,
   FolderKanban,
   Loader2,
+  LogIn,
   MessageSquare,
   MonitorPlay,
+  Shield,
   Sparkles,
+  User,
+  UserCheck,
   WifiOff,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  AccountDialog,
+  type AccountDialogMode,
+} from "@/components/auth/account-dialog";
 import { ProjectSidebar } from "@/components/workbench/project-sidebar";
 import { ChatPanel } from "@/components/workbench/chat-panel";
 import {
@@ -22,6 +32,7 @@ import {
 import { getSupabaseBrowserClient } from "@/lib/supabase/browser";
 import { cn } from "@/lib/utils";
 import type {
+  CurrentAccountInfo,
   MessageRecord,
   PreviewStatus,
   ProjectDetailResponse,
@@ -36,6 +47,7 @@ import type {
 } from "@/lib/types";
 
 const LAST_PROJECT_STORAGE_KEY = "atoms-demo:last-project-id";
+const SIGNED_OUT_STORAGE_KEY = "atoms-demo:signed-out";
 const PROJECT_DETAIL_CACHE_LIMIT = 8;
 
 type MobilePane = "projects" | "chat" | "workspace";
@@ -43,6 +55,11 @@ type MobilePane = "projects" | "chat" | "workspace";
 export function AtomsWorkbench() {
   const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [account, setAccount] = useState<CurrentAccountInfo | null>(null);
+  const [disabledMessage, setDisabledMessage] = useState<string | null>(null);
+  const [signedOutMode, setSignedOutMode] = useState(false);
+  const [accountDialogOpen, setAccountDialogOpen] = useState(false);
+  const [accountDialogMode, setAccountDialogMode] = useState<AccountDialogMode>("login");
 
   const [projects, setProjects] = useState<ProjectListItem[]>([]);
   const [projectsLoading, setProjectsLoading] = useState(true);
@@ -167,28 +184,72 @@ export function AtomsWorkbench() {
     }
   }, [applyProjectDetail]);
 
-  const refreshProjectsList = useCallback(async (): Promise<ProjectListItem[]> => {
+  const refreshProjectsList = useCallback(async (): Promise<{
+    projects: ProjectListItem[];
+    account: CurrentAccountInfo | null;
+  }> => {
     const seq = ++projectsListSeqRef.current;
     const res = await fetch("/api/projects", { cache: "no-store" });
+    if (res.status === 403) {
+      const body = (await res.json().catch(() => ({}))) as {
+        code?: string;
+        message?: string;
+      };
+      if (body.code === "ACCOUNT_DISABLED") {
+        const supabase = getSupabaseBrowserClient();
+        await supabase.auth.signOut().catch(() => {});
+        setAccount(null);
+        setDisabledMessage(
+          body.message || "该账号已被管理员停用，无法继续使用受保护功能。"
+        );
+        throw new Error("ACCOUNT_DISABLED");
+      }
+    }
     if (!res.ok) {
       throw new Error("读取项目列表失败");
     }
     const data = (await res.json()) as {
       projects: ProjectListItem[];
       quota: QuotaStatus;
+      account?: CurrentAccountInfo;
     };
     if (seq === projectsListSeqRef.current) {
       setProjects(data.projects);
       setQuota(data.quota);
+      if (data.account) {
+        setAccount(data.account);
+      }
     }
-    return data.projects;
+    return { projects: data.projects, account: data.account ?? null };
   }, []);
 
-  // Initialize Supabase Anonymous Auth session & restore project on mount
-  useEffect(() => {
-    let cancelled = false;
+  const resetLocalWorkspaceState = useCallback(() => {
+    projectLoadController.current?.abort();
+    projectDetails.current.clear();
+    loadSeqRef.current += 1;
+    inspectSeqRef.current += 1;
+    activeProjectIdRef.current = null;
+    setSelectedProjectId(null);
+    setActiveProject(null);
+    setCurrentVersion(null);
+    setInspectedVersion(null);
+    setVersions([]);
+    setMessages([]);
+    setLatestRun(null);
+    setActiveRun(null);
+    setSaveStatus("idle");
+    setPreviewStatus("loading");
+    setPreviewError(null);
+    setProjectLoadError(false);
+    setPendingRepairPrompt(null);
+    setDraftRequest((c) => c + 1);
+  }, []);
 
-    async function bootstrap() {
+  const initializeSessionAndLoad = useCallback(
+    async (allowAnonymousAutoSignIn: boolean) => {
+      setAuthError(null);
+      setDisabledMessage(null);
+      setProjectsLoading(true);
       try {
         const supabase = getSupabaseBrowserClient();
         const {
@@ -196,6 +257,12 @@ export function AtomsWorkbench() {
         } = await supabase.auth.getSession();
 
         if (!session) {
+          if (!allowAnonymousAutoSignIn) {
+            setSignedOutMode(true);
+            setAuthReady(false);
+            setProjectsLoading(false);
+            return;
+          }
           const { error: signInErr } = await supabase.auth.signInAnonymously();
           if (signInErr) {
             throw new Error(
@@ -204,11 +271,26 @@ export function AtomsWorkbench() {
           }
         }
 
-        if (cancelled) return;
-
-        const list = await refreshProjectsList();
-        if (cancelled) return;
+        setSignedOutMode(false);
+        const { projects: list, account: loadedAccount } = await refreshProjectsList();
         setAuthReady(true);
+
+        // If returning from guest email upgrade verification, prompt user to set password
+        try {
+          const url = new URL(window.location.href);
+          if (
+            url.searchParams.get("upgrade") === "set-password" &&
+            loadedAccount &&
+            !loadedAccount.isAnonymous
+          ) {
+            setAccountDialogMode("set-password");
+            setAccountDialogOpen(true);
+            url.searchParams.delete("upgrade");
+            window.history.replaceState({}, "", `${url.pathname}${url.search}`);
+          }
+        } catch {
+          // Ignore URL parse issues
+        }
 
         let savedId: string | null = null;
         try {
@@ -226,23 +308,83 @@ export function AtomsWorkbench() {
           await loadProjectDetail(targetId, true);
         }
       } catch (err) {
-        if (!cancelled) {
-          setAuthError(
-            err instanceof Error ? err.message : "初始化访客工作台失败"
-          );
+        if (err instanceof Error && err.message === "ACCOUNT_DISABLED") {
+          return;
         }
+        setAuthError(
+          err instanceof Error ? err.message : "初始化工作台会话失败"
+        );
       } finally {
-        if (!cancelled) {
-          setProjectsLoading(false);
-        }
+        setProjectsLoading(false);
       }
-    }
+    },
+    [loadProjectDetail, refreshProjectsList]
+  );
 
-    void bootstrap();
-    return () => {
-      cancelled = true;
-    };
-  }, [loadProjectDetail, refreshProjectsList]);
+  // Initialize Supabase session (email or anonymous guest) & restore project on mount
+  useEffect(() => {
+    let wasSignedOut = false;
+    let forceLoginEntry = false;
+    try {
+      wasSignedOut = window.sessionStorage.getItem(SIGNED_OUT_STORAGE_KEY) === "1";
+      const url = new URL(window.location.href);
+      if (url.searchParams.get("auth") === "login") {
+        forceLoginEntry = true;
+        url.searchParams.delete("auth");
+        window.history.replaceState({}, "", `${url.pathname}${url.search}`);
+      }
+    } catch {
+      wasSignedOut = false;
+    }
+    if (forceLoginEntry) {
+      setAccountDialogMode("login");
+      setAccountDialogOpen(true);
+    }
+    void initializeSessionAndLoad(!wasSignedOut && !forceLoginEntry);
+  }, [initializeSessionAndLoad]);
+
+  const handleOpenAccount = (mode: AccountDialogMode) => {
+    setAccountDialogMode(mode);
+    setAccountDialogOpen(true);
+  };
+
+  const handleAuthChanged = useCallback(async () => {
+    try {
+      window.sessionStorage.removeItem(SIGNED_OUT_STORAGE_KEY);
+      window.localStorage.removeItem(LAST_PROJECT_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    resetLocalWorkspaceState();
+    await initializeSessionAndLoad(true);
+  }, [initializeSessionAndLoad, resetLocalWorkspaceState]);
+
+  const handleSignOut = useCallback(async () => {
+    const supabase = getSupabaseBrowserClient();
+    await supabase.auth.signOut();
+    try {
+      window.sessionStorage.setItem(SIGNED_OUT_STORAGE_KEY, "1");
+      window.localStorage.removeItem(LAST_PROJECT_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    resetLocalWorkspaceState();
+    setProjects([]);
+    setAccount(null);
+    setAuthReady(false);
+    setSignedOutMode(true);
+  }, [resetLocalWorkspaceState]);
+
+  const handleContinueAsGuest = async () => {
+    try {
+      window.sessionStorage.removeItem(SIGNED_OUT_STORAGE_KEY);
+      window.localStorage.removeItem(LAST_PROJECT_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+    resetLocalWorkspaceState();
+    await initializeSessionAndLoad(true);
+  };
 
   const handleSelectProject = async (projectId: string) => {
     if (projectId === activeProjectIdRef.current && !projectLoadError) {
@@ -578,6 +720,78 @@ export function AtomsWorkbench() {
     }
   };
 
+  if (disabledMessage) {
+    return (
+      <main
+        className="flex h-screen items-center justify-center bg-[#090c12] p-6"
+        data-testid="account-disabled-screen"
+      >
+        <div className="max-w-md rounded-2xl border border-red-500/35 bg-[#101622] p-6 text-center space-y-4">
+          <Ban className="mx-auto h-9 w-9 text-red-400" />
+          <h1 className="text-base font-semibold text-white">账号已被停用</h1>
+          <p className="text-xs leading-relaxed text-slate-300">{disabledMessage}</p>
+          <div className="flex flex-col gap-2">
+            <Button
+              onClick={() => {
+                setDisabledMessage(null);
+                setSignedOutMode(true);
+                handleOpenAccount("login");
+              }}
+            >
+              切换其他账号登录
+            </Button>
+            <Button variant="outline" onClick={() => void handleContinueAsGuest()}>
+              以新访客继续试用
+            </Button>
+          </div>
+        </div>
+      </main>
+    );
+  }
+
+  if (signedOutMode) {
+    return (
+      <main
+        className="flex h-screen items-center justify-center bg-[#090c12] p-6"
+        data-testid="signed-out-screen"
+      >
+        <div className="max-w-md w-full rounded-2xl border border-[#222d42] bg-[#101622] p-6 text-center space-y-4 shadow-xl">
+          <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-xl border border-indigo-500/40 bg-indigo-500/15 text-indigo-300">
+            <Sparkles className="h-5 w-5" />
+          </div>
+          <h1 className="text-base font-semibold text-white">已退出账号登录</h1>
+          <p className="text-xs leading-relaxed text-slate-400">
+            你可以重新登录邮箱账号恢复云端项目，或者开启新的免注册访客试用会话。
+          </p>
+          <div className="flex flex-col gap-2">
+            <Button
+              onClick={() => handleOpenAccount("login")}
+              data-testid="signed-out-login-btn"
+            >
+              <LogIn className="h-4 w-4" />
+              登录 / 注册邮箱账号
+            </Button>
+            <Button
+              variant="outline"
+              onClick={() => void handleContinueAsGuest()}
+              data-testid="signed-out-guest-btn"
+            >
+              以访客身份继续试用
+            </Button>
+          </div>
+        </div>
+        <AccountDialog
+          open={accountDialogOpen}
+          initialMode={accountDialogMode}
+          account={account}
+          onClose={() => setAccountDialogOpen(false)}
+          onAuthChanged={handleAuthChanged}
+          onSignOut={handleSignOut}
+        />
+      </main>
+    );
+  }
+
   if (authError) {
     return (
       <main className="flex h-screen items-center justify-center bg-[#090c12] p-6">
@@ -585,7 +799,20 @@ export function AtomsWorkbench() {
           <AlertTriangle className="mx-auto h-8 w-8 text-red-400" />
           <h1 className="text-base font-semibold text-white">工作台初始化失败</h1>
           <p className="text-xs leading-relaxed text-slate-300">{authError}</p>
-          <Button onClick={() => window.location.reload()}>刷新重试</Button>
+          <div className="flex flex-col gap-2 pt-1">
+            <Button
+              onClick={() => {
+                setAuthError(null);
+                setSignedOutMode(true);
+                handleOpenAccount("login");
+              }}
+            >
+              改用邮箱账号登录
+            </Button>
+            <Button variant="outline" onClick={() => window.location.reload()}>
+              刷新重试
+            </Button>
+          </div>
         </div>
       </main>
     );
@@ -608,7 +835,7 @@ export function AtomsWorkbench() {
           )}
         </div>
 
-        {/* Separate Save Status & Preview Status badges */}
+        {/* Separate Save Status, Preview Status badges & Account Entry */}
         <div className="flex items-center gap-2 shrink-0">
           {switchingProject ? (
             <Badge variant="secondary">
@@ -619,6 +846,47 @@ export function AtomsWorkbench() {
               {renderSaveBadge()}
               {renderPreviewBadge()}
             </>
+          )}
+
+          {account?.role === "admin" && (
+            <Button
+              asChild
+              variant="outline"
+              size="sm"
+              className="hidden sm:inline-flex h-7 px-2.5 text-xs"
+              data-testid="header-admin-link"
+            >
+              <Link href="/admin">
+                <Shield className="h-3.5 w-3.5 text-indigo-400" />
+                管理后台
+              </Link>
+            </Button>
+          )}
+
+          {authReady && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 px-2.5 text-xs"
+              data-testid="account-trigger-btn"
+              onClick={() =>
+                handleOpenAccount(
+                  account && !account.isAnonymous ? "profile" : "login"
+                )
+              }
+            >
+              {account && !account.isAnonymous ? (
+                <>
+                  <UserCheck className="h-3.5 w-3.5 text-emerald-400" />
+                  <span className="max-w-[140px] truncate">{account.email}</span>
+                </>
+              ) : (
+                <>
+                  <User className="h-3.5 w-3.5 text-slate-300" />
+                  <span>访客 · 登录/升级</span>
+                </>
+              )}
+            </Button>
           )}
         </div>
       </header>
@@ -675,9 +943,11 @@ export function AtomsWorkbench() {
           collapsed={sidebarCollapsed}
           loading={projectsLoading}
           quota={quota}
+          account={account}
           onToggleCollapse={() => setSidebarCollapsed((v) => !v)}
           onSelectProject={handleSelectProject}
           onCreateNew={handleCreateNewDraft}
+          onOpenAccount={handleOpenAccount}
           className={cn(
             mobilePane === "projects" ? "flex w-full lg:w-64" : "hidden lg:flex"
           )}
@@ -765,6 +1035,15 @@ export function AtomsWorkbench() {
           />
         </div>
       </div>
+
+      <AccountDialog
+        open={accountDialogOpen}
+        initialMode={accountDialogMode}
+        account={account}
+        onClose={() => setAccountDialogOpen(false)}
+        onAuthChanged={handleAuthChanged}
+        onSignOut={handleSignOut}
+      />
     </div>
   );
 }

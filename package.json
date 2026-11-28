@@ -8,6 +8,8 @@
     "start": "next start --port 3000",
     "typecheck": "tsc --noEmit",
     "db:migrate": "node scripts/apply-migration.mjs",
+    "auth:configure": "node scripts/configure-supabase-auth.mjs",
+    "admin:bootstrap": "node scripts/bootstrap-admin.mjs",
     "test": "vitest run",
     "test:unit": "vitest run tests/unit",
     "test:db": "vitest run tests/integration",

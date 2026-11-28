@@ -39,6 +39,12 @@ export async function createSupabaseServerClient(): Promise<SupabaseClient> {
   });
 }
 
+function isBannedAuthError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  const combined = `${error.code ?? ""} ${error.message ?? ""}`.toLowerCase();
+  return combined.includes("user_banned") || combined.includes("banned");
+}
+
 /**
  * Resolves the verified Supabase user from either Bearer token (for API clients / tests)
  * or SSR session cookies (for browser workbench).
@@ -46,6 +52,7 @@ export async function createSupabaseServerClient(): Promise<SupabaseClient> {
 export async function getAuthenticatedSupabase(request?: Request): Promise<{
   supabase: SupabaseClient;
   user: User | null;
+  banned?: boolean;
 }> {
   const authHeader = request?.headers.get("authorization");
   if (authHeader && authHeader.toLowerCase().startsWith("bearer ")) {
@@ -65,7 +72,7 @@ export async function getAuthenticatedSupabase(request?: Request): Promise<{
     });
     const { data, error } = await supabase.auth.getUser(token);
     if (error || !data.user) {
-      return { supabase, user: null };
+      return { supabase, user: null, banned: isBannedAuthError(error) };
     }
     return { supabase, user: data.user };
   }
@@ -73,7 +80,7 @@ export async function getAuthenticatedSupabase(request?: Request): Promise<{
   const supabase = await createSupabaseServerClient();
   const { data, error } = await supabase.auth.getUser();
   if (error || !data.user) {
-    return { supabase, user: null };
+    return { supabase, user: null, banned: isBannedAuthError(error) };
   }
   return { supabase, user: data.user };
 }

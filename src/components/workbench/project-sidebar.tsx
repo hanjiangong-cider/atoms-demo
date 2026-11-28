@@ -9,10 +9,13 @@ import {
   Plus,
   ShieldAlert,
   Sparkles,
+  UserCheck,
+  UserPlus,
 } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { cn, formatRelativeTime } from "@/lib/utils";
-import type { ProjectListItem, QuotaStatus } from "@/lib/types";
+import type { CurrentAccountInfo, ProjectListItem, QuotaStatus } from "@/lib/types";
 
 interface ProjectSidebarProps {
   projects: ProjectListItem[];
@@ -21,9 +24,11 @@ interface ProjectSidebarProps {
   collapsed: boolean;
   loading: boolean;
   quota: QuotaStatus;
+  account: CurrentAccountInfo | null;
   onToggleCollapse: () => void;
   onSelectProject: (projectId: string) => void;
   onCreateNew: () => void;
+  onOpenAccount: (mode: "profile" | "login" | "upgrade") => void;
   className?: string;
 }
 
@@ -34,9 +39,11 @@ export function ProjectSidebar({
   collapsed,
   loading,
   quota,
+  account,
   onToggleCollapse,
   onSelectProject,
   onCreateNew,
+  onOpenAccount,
   className,
 }: ProjectSidebarProps) {
   if (collapsed) {
@@ -199,12 +206,61 @@ export function ProjectSidebar({
             剩余 {quota.remaining} / {quota.dailyLimit}
           </span>
         </div>
-        <div className="flex items-start gap-2 rounded-lg border border-[#212b3f] bg-[#101622] p-2 text-[11px] leading-relaxed text-slate-400">
-          <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400/90" />
-          <span>
-            当前为免注册访客会话，支持同浏览器刷新和重开恢复；清除浏览器数据或更换设备后无法找回原项目。
-          </span>
-        </div>
+        {account && !account.isAnonymous ? (
+          <div className="rounded-lg border border-emerald-500/25 bg-[#101622] p-2.5 space-y-2 text-[11px]">
+            <div className="flex items-center justify-between gap-1.5">
+              <div className="flex items-center gap-1.5 min-w-0 text-slate-200 font-medium">
+                <UserCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                <span className="truncate">{account.email}</span>
+              </div>
+              <Badge variant={account.emailVerified ? "success" : "warning"} className="px-1.5 py-0 text-[10px]">
+                {account.emailVerified ? "已验证" : "待验证"}
+              </Badge>
+            </div>
+            <div className="text-slate-400 leading-relaxed">
+              正式邮箱账号，刷新或跨浏览器登录后自动恢复全部项目。
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              className="w-full h-7 text-[11px]"
+              onClick={() => onOpenAccount("profile")}
+              data-testid="sidebar-account-btn"
+            >
+              账号管理 / 退出
+            </Button>
+          </div>
+        ) : (
+          <div className="rounded-lg border border-[#212b3f] bg-[#101622] p-2.5 space-y-2 text-[11px] leading-relaxed text-slate-400">
+            <div className="flex items-start gap-2">
+              <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400/90" />
+              <span>
+                当前为免注册访客会话，支持同浏览器刷新和重开恢复；清除浏览器数据或更换设备后无法找回原项目。
+              </span>
+            </div>
+            <div className="flex gap-1.5">
+              <Button
+                size="sm"
+                variant="outline"
+                className="flex-1 h-7 text-[11px]"
+                onClick={() => onOpenAccount("upgrade")}
+                data-testid="sidebar-upgrade-btn"
+              >
+                <UserPlus className="h-3 w-3" />
+                升级账号
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-[11px]"
+                onClick={() => onOpenAccount("login")}
+                data-testid="sidebar-login-btn"
+              >
+                登录
+              </Button>
+            </div>
+          </div>
+        )}
       </div>
     </aside>
   );

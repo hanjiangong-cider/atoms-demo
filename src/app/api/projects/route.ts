@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { getAuthenticatedSupabase } from "@/lib/supabase/server";
+import {
+  authErrorResponse,
+  getActiveAuthenticatedContext,
+} from "@/lib/auth/server-auth";
 import {
   createProjectWithInitialVersion,
   getUserQuota,
@@ -18,22 +21,20 @@ const createProjectSchema = z.object({
 
 export async function GET(request: Request) {
   try {
-    const { supabase, user } = await getAuthenticatedSupabase(request);
-    if (!user) {
-      return NextResponse.json(
-        { code: "UNAUTHORIZED", message: "请先建立访客会话。" },
-        { status: 401 }
-      );
+    const auth = await getActiveAuthenticatedContext(request);
+    if (!auth.ok) {
+      return authErrorResponse(auth);
     }
 
     const [projects, quota] = await Promise.all([
-      listProjectsForUser(supabase),
-      getUserQuota(supabase, user.id),
+      listProjectsForUser(auth.supabase),
+      getUserQuota(auth.supabase, auth.user.id),
     ]);
 
     return NextResponse.json({
-      userId: user.id,
-      isAnonymous: Boolean(user.is_anonymous),
+      userId: auth.user.id,
+      isAnonymous: auth.account.isAnonymous,
+      account: auth.account,
       projects,
       quota,
     });
@@ -45,12 +46,9 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
-    const { supabase, user } = await getAuthenticatedSupabase(request);
-    if (!user) {
-      return NextResponse.json(
-        { code: "UNAUTHORIZED", message: "请先建立访客会话。" },
-        { status: 401 }
-      );
+    const auth = await getActiveAuthenticatedContext(request);
+    if (!auth.ok) {
+      return authErrorResponse(auth);
     }
 
     const rawBody = await request.json().catch(() => ({}));
@@ -70,12 +68,12 @@ export async function POST(request: Request) {
           : "未命名应用";
 
     const created = await createProjectWithInitialVersion(
-      supabase,
+      auth.supabase,
       derivedName,
       INITIAL_EDITABLE_FILES
     );
 
-    const quota = await getUserQuota(supabase, user.id);
+    const quota = await getUserQuota(auth.supabase, auth.user.id);
 
     return NextResponse.json(
       {
