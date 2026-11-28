@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { authErrorResponse, requireAdminContext } from "@/lib/auth/server-auth";
+import {
+  executeAdminUserStatusChange,
+  type AdminStatusRpcResult,
+} from "@/lib/admin/user-status-service";
 import { logSafeServerEvent } from "@/lib/agent/errors";
 import type { UserProfileRecord } from "@/lib/types";
 
@@ -43,113 +47,68 @@ export async function POST(
   const { action, reason } = parsed.data;
   const { adminClient, adminUser, adminProfile } = adminAuth;
 
-  if (targetUserId === adminUser.id) {
-    return NextResponse.json(
-      { code: "CANNOT_MODIFY_SELF", message: "不允许停用或修改当前管理员自身账号。" },
-      { status: 400 }
-    );
-  }
-
-  const { data: targetProfile, error: lookupErr } = await adminClient
-    .from("user_profiles")
-    .select("*")
-    .eq("id", targetUserId)
-    .maybeSingle();
-
-  if (lookupErr) {
-    return NextResponse.json(
-      { code: "INTERNAL_ERROR", message: "查询目标账号失败。" },
-      { status: 500 }
-    );
-  }
-
-  if (!targetProfile) {
-    return NextResponse.json(
-      { code: "USER_NOT_FOUND", message: "目标用户不存在。" },
-      { status: 404 }
-    );
-  }
-
-  const target = targetProfile as UserProfileRecord;
-  if (target.role === "admin") {
-    return NextResponse.json(
-      { code: "CANNOT_MODIFY_ADMIN", message: "后台仅允许停用或恢复普通账号，不能修改管理员账号状态。" },
-      { status: 403 }
-    );
-  }
-
-  // Update Supabase Auth ban status so login/token refresh is immediately enforced at Auth layer too
-  const banDuration = action === "disable" ? "876000h" : "none";
-  const { error: authUpdateErr } = await adminClient.auth.admin.updateUserById(
-    targetUserId,
-    { ban_duration: banDuration }
+  const outcome = await executeAdminUserStatusChange(
+    {
+      getTargetProfile: async (uid) => {
+        const { data, error } = await adminClient
+          .from("user_profiles")
+          .select("*")
+          .eq("id", uid)
+          .maybeSingle();
+        return {
+          data: (data as UserProfileRecord | null) ?? null,
+          error: error ? { message: error.message } : null,
+        };
+      },
+      updateAuthBan: async (uid, banDuration) => {
+        const { error } = await adminClient.auth.admin.updateUserById(uid, {
+          ban_duration: banDuration,
+        });
+        return { error: error ? { message: error.message } : null };
+      },
+      commitStatusWithAuditRpc: async (params) => {
+        const { data, error } = await adminClient.rpc(
+          "admin_set_user_status_with_audit",
+          {
+            p_actor_id: params.actorId,
+            p_actor_email: params.actorEmail,
+            p_target_user_id: params.targetUserId,
+            p_action: params.action,
+            p_reason: params.reason,
+          }
+        );
+        return {
+          data: (data as AdminStatusRpcResult | null) ?? null,
+          error: error ? { message: error.message } : null,
+        };
+      },
+      logEvent: logSafeServerEvent,
+    },
+    {
+      actorId: adminUser.id,
+      actorEmail: adminProfile.email ?? adminUser.email ?? null,
+      targetUserId,
+      action,
+      reason,
+    }
   );
 
-  if (authUpdateErr) {
+  if (!outcome.ok) {
     return NextResponse.json(
-      { code: "AUTH_UPDATE_FAILED", message: `更新认证状态失败：${authUpdateErr.message}` },
-      { status: 500 }
-    );
-  }
-
-  const nextStatus = action === "disable" ? "disabled" : "active";
-  const nowIso = new Date().toISOString();
-
-  const { data: updatedProfile, error: profileUpdateErr } = await adminClient
-    .from("user_profiles")
-    .update({
-      status: nextStatus,
-      disabled_at: action === "disable" ? nowIso : null,
-      disabled_by: action === "disable" ? adminUser.id : null,
-      disabled_reason: action === "disable" ? reason || null : null,
-      updated_at: nowIso,
-    })
-    .eq("id", targetUserId)
-    .select("*")
-    .single();
-
-  if (profileUpdateErr) {
-    return NextResponse.json(
-      { code: "INTERNAL_ERROR", message: "更新用户状态记录失败。" },
-      { status: 500 }
-    );
-  }
-
-  const auditAction = action === "disable" ? "disable_user" : "restore_user";
-  const { data: auditRecord, error: auditErr } = await adminClient
-    .from("admin_audit_logs")
-    .insert({
-      actor_id: adminUser.id,
-      actor_email: adminProfile.email ?? adminUser.email ?? null,
-      target_user_id: targetUserId,
-      target_email: target.email,
-      action: auditAction,
-      reason: reason || null,
-      metadata: {
-        previous_status: target.status,
-        next_status: nextStatus,
+      {
+        code: outcome.code,
+        message: outcome.message,
+        ...(typeof outcome.compensated === "boolean"
+          ? { compensated: outcome.compensated }
+          : {}),
       },
-    })
-    .select("*")
-    .single();
-
-  if (auditErr) {
-    logSafeServerEvent("error", "admin_audit_insert_failed", {
-      actorId: adminUser.id,
-      targetUserId,
-      action: auditAction,
-    });
+      { status: outcome.status }
+    );
   }
-
-  logSafeServerEvent("info", "admin_user_status_updated", {
-    actorId: adminUser.id,
-    targetUserId,
-    action: auditAction,
-    nextStatus,
-  });
 
   return NextResponse.json({
-    user: updatedProfile as UserProfileRecord,
-    audit: auditRecord ?? null,
+    changed: outcome.changed,
+    user: outcome.user,
+    audit: outcome.audit,
   });
 }

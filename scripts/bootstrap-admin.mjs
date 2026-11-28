@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Controlled bootstrap script for initializing the first admin account.
- * Promotes ONLY the explicitly specified verified, non-anonymous email account.
+ * Atomically promotes ONLY the explicitly specified verified, non-anonymous email account
+ * and writes a matching bootstrap_admin audit record inside a single Postgres transaction.
  * Never grants admin privileges to arbitrary users.
  *
  * Usage:
@@ -61,63 +62,43 @@ const admin = createClient(supabaseUrl, secretKey, {
   auth: { persistSession: false, autoRefreshToken: false },
 });
 
-const { data: profile, error: lookupErr } = await admin
-  .from("user_profiles")
-  .select("*")
-  .ilike("email", targetEmail)
-  .maybeSingle();
-
-if (lookupErr) {
-  console.error(`Failed to query user_profiles: ${lookupErr.message}`);
-  process.exit(1);
-}
-
-if (!profile) {
-  console.error(
-    `No registered user found for ${targetEmail}. Please sign up and verify the email first.`
-  );
-  process.exit(1);
-}
-
-if (profile.is_anonymous || !profile.email_confirmed_at) {
-  console.error(
-    `Refusing to promote ${targetEmail}: account must be a non-anonymous, email-verified user.`
-  );
-  process.exit(1);
-}
-
-if (profile.status === "disabled") {
-  console.error(`Refusing to promote ${targetEmail}: account is currently disabled.`);
-  process.exit(1);
-}
-
-if (profile.role === "admin") {
-  console.log(`User ${profile.email} (${profile.id}) is already an admin.`);
-  process.exit(0);
-}
-
-const { error: updateErr } = await admin
-  .from("user_profiles")
-  .update({ role: "admin", updated_at: new Date().toISOString() })
-  .eq("id", profile.id);
-
-if (updateErr) {
-  console.error(`Failed to promote admin: ${updateErr.message}`);
-  process.exit(1);
-}
-
-const { error: auditErr } = await admin.from("admin_audit_logs").insert({
-  actor_id: profile.id,
-  actor_email: profile.email,
-  target_user_id: profile.id,
-  target_email: profile.email,
-  action: "bootstrap_admin",
-  reason: "Controlled bootstrap via scripts/bootstrap-admin.mjs",
-  metadata: { source: "cli_bootstrap" },
+const { data, error } = await admin.rpc("admin_bootstrap_with_audit", {
+  p_target_email: targetEmail,
+  p_reason: "Controlled bootstrap via scripts/bootstrap-admin.mjs",
 });
 
-if (auditErr) {
-  console.warn(`Admin promoted, but audit log insert failed: ${auditErr.message}`);
+if (error || !data) {
+  console.error(
+    `Atomic admin bootstrap failed (role and audit log unchanged): ${error?.message || "no response"}`
+  );
+  process.exit(1);
 }
 
-console.log(`Successfully promoted verified user ${profile.email} (${profile.id}) to admin.`);
+switch (data.outcome) {
+  case "not_found":
+    console.error(
+      `No registered user found for ${targetEmail}. Please sign up and verify the email first.`
+    );
+    process.exit(1);
+  case "not_verified":
+    console.error(
+      `Refusing to promote ${targetEmail}: account must be a non-anonymous, email-verified user.`
+    );
+    process.exit(1);
+  case "disabled":
+    console.error(`Refusing to promote ${targetEmail}: account is currently disabled.`);
+    process.exit(1);
+  case "already_admin":
+    console.log(
+      `User ${data.user?.email} (${data.user?.id}) is already an admin (no changes made).`
+    );
+    process.exit(0);
+  case "promoted":
+    console.log(
+      `Successfully promoted verified user ${data.user?.email} (${data.user?.id}) to admin with audit record ${data.audit?.id}.`
+    );
+    process.exit(0);
+  default:
+    console.error(`Unexpected bootstrap outcome: ${JSON.stringify(data)}`);
+    process.exit(1);
+}

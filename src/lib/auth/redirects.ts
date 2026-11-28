@@ -1,21 +1,79 @@
-const ALLOWED_PATH_PREFIXES = [
+const ALLOWED_EXACT_PATHS = new Set([
   "/",
   "/admin",
   "/auth/reset-password",
   "/auth/verify",
-];
+]);
 
-const DEFAULT_ALLOWED_ORIGINS = [
-  "https://atoms-demo-eta-virid.vercel.app",
+export const PRODUCTION_ORIGIN = "https://atoms-demo-eta-virid.vercel.app";
+
+const EXPLICIT_LOCAL_ORIGINS = [
   "http://localhost:3000",
   "http://127.0.0.1:3000",
   "http://127.0.0.1:3100",
 ];
 
+function normalizeOriginCandidate(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return null;
+    }
+    if (
+      parsed.protocol === "http:" &&
+      parsed.hostname !== "localhost" &&
+      parsed.hostname !== "127.0.0.1"
+    ) {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Returns the explicit, non-wildcard set of trusted origins for this deployment.
+ */
+export function getAllowedOrigins(): Set<string> {
+  const origins = new Set<string>([PRODUCTION_ORIGIN, ...EXPLICIT_LOCAL_ORIGINS]);
+
+  const configuredAppOrigin = normalizeOriginCandidate(process.env.NEXT_PUBLIC_APP_URL);
+  if (configuredAppOrigin) {
+    origins.add(configuredAppOrigin);
+  }
+
+  const serverVercelOrigin = normalizeOriginCandidate(process.env.VERCEL_URL);
+  if (serverVercelOrigin) {
+    origins.add(serverVercelOrigin);
+  }
+
+  const publicVercelOrigin = normalizeOriginCandidate(process.env.NEXT_PUBLIC_VERCEL_URL);
+  if (publicVercelOrigin) {
+    origins.add(publicVercelOrigin);
+  }
+
+  const extraOrigins = process.env.ALLOWED_AUTH_ORIGINS;
+  if (extraOrigins) {
+    for (const part of extraOrigins.split(",")) {
+      const normalized = normalizeOriginCandidate(part);
+      if (normalized) {
+        origins.add(normalized);
+      }
+    }
+  }
+
+  return origins;
+}
+
 /**
  * Strictly validates an internal post-auth redirect path.
  * Prevents open redirects via protocol-relative URLs (//evil.com), backslashes,
- * absolute URLs, or control characters.
+ * absolute URLs, control characters, or unapproved routes.
  */
 export function sanitizeNextPath(rawNext: string | null | undefined): string {
   if (!rawNext || typeof rawNext !== "string") {
@@ -35,17 +93,12 @@ export function sanitizeNextPath(rawNext: string | null | undefined): string {
     return "/";
   }
 
-  // Reject scheme-like patterns even inside path
   try {
     const parsed = new URL(trimmed, "https://atoms-demo.invalid");
     if (parsed.origin !== "https://atoms-demo.invalid") {
       return "/";
     }
-    const pathname = parsed.pathname;
-    const isAllowedPrefix = ALLOWED_PATH_PREFIXES.some(
-      (prefix) => pathname === prefix || (prefix !== "/" && pathname.startsWith(`${prefix}/`))
-    );
-    if (!isAllowedPrefix) {
+    if (!ALLOWED_EXACT_PATHS.has(parsed.pathname)) {
       return "/";
     }
     return `${parsed.pathname}${parsed.search}`;
@@ -60,53 +113,7 @@ export function isAllowedOrigin(origin: string): boolean {
     if (u.protocol !== "http:" && u.protocol !== "https:") {
       return false;
     }
-
-    const configuredAppUrl = process.env.NEXT_PUBLIC_APP_URL?.trim();
-    if (configuredAppUrl) {
-      try {
-        if (new URL(configuredAppUrl).origin === u.origin) {
-          return true;
-        }
-      } catch {
-        // Ignore malformed NEXT_PUBLIC_APP_URL
-      }
-    }
-
-    const vercelUrl = process.env.VERCEL_URL?.trim();
-    if (vercelUrl) {
-      const normalizedVercel = vercelUrl.startsWith("http")
-        ? vercelUrl
-        : `https://${vercelUrl}`;
-      try {
-        if (new URL(normalizedVercel).origin === u.origin) {
-          return true;
-        }
-      } catch {
-        // Ignore
-      }
-    }
-
-    if (DEFAULT_ALLOWED_ORIGINS.includes(u.origin)) {
-      return true;
-    }
-
-    // Allow preview deployments of atoms-demo on vercel.app over HTTPS
-    if (
-      u.protocol === "https:" &&
-      /^atoms-demo(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(u.hostname)
-    ) {
-      return true;
-    }
-
-    // Allow local dev/test loopback origins on arbitrary ports
-    if (
-      u.protocol === "http:" &&
-      (u.hostname === "localhost" || u.hostname === "127.0.0.1")
-    ) {
-      return true;
-    }
-
-    return false;
+    return getAllowedOrigins().has(u.origin);
   } catch {
     return false;
   }
@@ -151,11 +158,11 @@ export function resolveAllowedOrigin(requestUrl: string): string {
   } catch {
     // Fall through
   }
-  const configured = process.env.NEXT_PUBLIC_APP_URL?.trim();
+  const configured = normalizeOriginCandidate(process.env.NEXT_PUBLIC_APP_URL);
   if (configured && isAllowedOrigin(configured)) {
-    return new URL(configured).origin;
+    return configured;
   }
-  return "https://atoms-demo-eta-virid.vercel.app";
+  return PRODUCTION_ORIGIN;
 }
 
 export function buildAuthCallbackUrl(origin: string, nextPath = "/"): string {

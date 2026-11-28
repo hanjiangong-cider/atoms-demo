@@ -14,9 +14,11 @@ function ResetPasswordContent() {
   const params = useSearchParams();
   const statusParam = params.get("status");
   const errorMessageParam = params.get("message");
-  const verifiedParam = params.get("verified");
 
-  const [hasRecoverySession, setHasRecoverySession] = useState(verifiedParam === "1");
+  // Never trust URL flags (such as ?verified=1) or ordinary logged-in sessions.
+  // Only accept server-verified recovery session state from /api/auth/recovery-status.
+  const [hasRecoverySession, setHasRecoverySession] = useState(false);
+  const [recoveryEmail, setRecoveryEmail] = useState<string | null>(null);
   const [checkingSession, setCheckingSession] = useState(true);
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -35,15 +37,29 @@ function ResetPasswordContent() {
   useEffect(() => {
     let cancelled = false;
     async function check() {
-      try {
-        const supabase = getSupabaseBrowserClient();
-        const {
-          data: { session },
-        } = await supabase.auth.getSession();
+      if (statusParam === "error") {
         if (!cancelled) {
-          if (session && session.user && !session.user.is_anonymous && statusParam !== "error") {
-            setHasRecoverySession(true);
-          }
+          setHasRecoverySession(false);
+          setCheckingSession(false);
+        }
+        return;
+      }
+
+      try {
+        const res = await fetch("/api/auth/recovery-status", {
+          cache: "no-store",
+        });
+        const data = (await res.json().catch(() => ({ valid: false }))) as {
+          valid?: boolean;
+          email?: string | null;
+        };
+        if (!cancelled) {
+          setHasRecoverySession(Boolean(res.ok && data.valid));
+          setRecoveryEmail(data.email ?? null);
+        }
+      } catch {
+        if (!cancelled) {
+          setHasRecoverySession(false);
         }
       } finally {
         if (!cancelled) setCheckingSession(false);
@@ -71,13 +87,23 @@ function ResetPasswordContent() {
 
     setSubmitting(true);
     try {
-      const supabase = getSupabaseBrowserClient();
-      const { error: updateErr } = await supabase.auth.updateUser({
-        password: newPassword,
+      const res = await fetch("/api/auth/complete-recovery", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: newPassword }),
       });
-      if (updateErr) {
-        throw updateErr;
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        code?: string;
+        message?: string;
+      };
+      if (!res.ok) {
+        if (body.code === "RECOVERY_SESSION_REQUIRED") {
+          setHasRecoverySession(false);
+        }
+        throw new Error(body.message || "重置密码失败，请重试。");
       }
+      setHasRecoverySession(false);
       setSuccess("密码重置成功！正在返回工作台…");
       window.setTimeout(() => {
         router.push("/");
@@ -125,7 +151,9 @@ function ResetPasswordContent() {
           </div>
           <h1 className="text-lg font-semibold text-white">重置账号密码</h1>
           <p className="text-xs text-slate-400">
-            通过验证邮件进入本页后，请设置至少 8 位的新登录密码。
+            {recoveryEmail
+              ? `正在为 ${recoveryEmail} 设置至少 8 位的新登录密码。`
+              : "仅支持通过邮箱中的有效密码重置链接进入本页后设置新密码。"}
           </p>
         </div>
 
@@ -199,9 +227,13 @@ function ResetPasswordContent() {
             </Button>
           </form>
         ) : (
-          <form onSubmit={handleRequestNewReset} className="space-y-3">
+          <form
+            onSubmit={handleRequestNewReset}
+            className="space-y-3"
+            data-testid="reset-no-session-form"
+          >
             <p className="text-xs text-slate-400">
-              当前没有有效的重置会话（链接可能已过期或已被使用）。你可以重新发送一封密码重置邮件：
+              当前没有有效的密码重置会话（链接可能已过期、已被使用，或未通过重置邮件进入）。如需修改当前已登录账号的密码，请在工作台账号面板操作；若忘记密码，请重新发送密码重置邮件：
             </p>
             <input
               type="email"

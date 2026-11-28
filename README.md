@@ -80,28 +80,34 @@ Supabase Anonymous Auth + Postgres + RLS + 事务 RPC
 npm ci
 ```
 
-### 3.2 应用数据库迁移（需在 Supabase 开启 Anonymous Auth 与 Email Auth）
+### 3.2 应用数据库迁移（需在 Supabase 开启 Anonymous Auth、Email Auth 与 Manual Linking）
 
-仓库迁移文件位于 [supabase/migrations/0001_atoms_demo.sql](./supabase/migrations/0001_atoms_demo.sql)（第一阶段核心表与事务 RPC）及 [supabase/migrations/0002_auth_accounts_and_admin.sql](./supabase/migrations/0002_auth_accounts_and_admin.sql)（第二阶段 `user_profiles`、`admin_audit_logs`、自动同步触发器与停用账号 RLS 校验）。配置好 `SUPABASE_ACCESS_TOKEN` 与 `NEXT_PUBLIC_SUPABASE_URL` 后执行：
+仓库迁移文件位于：
+- [supabase/migrations/0001_atoms_demo.sql](./supabase/migrations/0001_atoms_demo.sql)（第一阶段核心表与事务 RPC）
+- [supabase/migrations/0002_auth_accounts_and_admin.sql](./supabase/migrations/0002_auth_accounts_and_admin.sql)（第二阶段 `user_profiles`、`admin_audit_logs`、自动同步触发器与停用账号 SELECT RLS 校验）
+- [supabase/migrations/0003_phase2_hardening.sql](./supabase/migrations/0003_phase2_hardening.sql)（第二阶段加固：故障安全 `is_active_account`、全部 6 个 `SECURITY DEFINER` 写入 RPC 统一校验启用状态、精确邮箱冲突校验函数、原子化的管理员停用/恢复与初始化提权审计 RPC）
+
+配置好 `SUPABASE_ACCESS_TOKEN` 与 `NEXT_PUBLIC_SUPABASE_URL` 后执行：
 
 ```bash
 npm run db:migrate
 ```
 
-也可直接将上述两个迁移 SQL 按序粘贴至 Supabase SQL Editor 执行，并确保在 Supabase Authentication → Providers 中启用 **Email**（关闭自动确认 `mailer_autoconfirm=false`）与 **Anonymous Sign-Ins**。
+也可直接将上述三个迁移 SQL 按序粘贴至 Supabase SQL Editor 执行，并确保在 Supabase Authentication → Providers/Settings 中启用 **Email**（关闭自动确认 `mailer_autoconfirm=false`）、**Anonymous Sign-Ins** 与 **Manual Linking**（`security_manual_linking_enabled=true`，访客原地绑定邮箱所必需）。
 
 ### 3.2.1 认证邮件（Resend Custom SMTP）与允许回调地址配置
 
-在 `.env.local` 中配置全新的（轮换后的）`RESEND_API_KEY`、已完成域名验证的 `RESEND_FROM_EMAIL`、`RESEND_FROM_NAME` 与 `NEXT_PUBLIC_APP_URL` 后，运行：
+在 `.env.local` 中配置全新的（轮换后的）`RESEND_API_KEY`、已完成域名验证的 `RESEND_FROM_EMAIL`、`RESEND_FROM_NAME` 与 `NEXT_PUBLIC_APP_URL`（如需临时允许特定预览域名可额外设置 `ALLOWED_AUTH_ORIGINS`）后，运行：
 
 ```bash
 npm run auth:configure
 ```
 
-该脚本通过 Supabase Management API 配置：
-- **Custom SMTP（Resend）**：Host `smtp.resend.com`、Port `465`、Username `resend`、Password `RESEND_API_KEY`、Sender `RESEND_FROM_EMAIL`。
-- **允许的回调地址白名单（`uri_allow_list`）**：`https://atoms-demo-eta-virid.vercel.app/**`、`https://atoms-demo-*.vercel.app/**`、`http://localhost:3000/**`、`http://127.0.0.1:3000/**`、`http://127.0.0.1:3100/**` 及 `NEXT_PUBLIC_APP_URL/**`。
-- 服务端 `/auth/callback` 同时执行严格路径与来源白名单校验，拒绝任何外部开放重定向。
+该脚本会先读取现有 Supabase Auth 配置以保留既有设置，再通过 Supabase Management API 配置：
+- **Custom SMTP（Resend）**：当提供 `RESEND_API_KEY` 与 `RESEND_FROM_EMAIL` 时，配置 Host `smtp.resend.com`、Port `465`、Username `resend`、Password `RESEND_API_KEY`、Sender `RESEND_FROM_EMAIL`；未提供时保留现有 SMTP 配置不覆盖。
+- **访客原地升级支持**：开启 `security_manual_linking_enabled = true`、`external_email_enabled = true`、`external_anonymous_users_enabled = true`、`mailer_autoconfirm = false`，并关闭 `mailer_secure_email_change_enabled = false`（避免 Supabase Auth 在匿名用户无旧邮箱时触发 `Email address "" is invalid` 的双确认已知问题）。
+- **严格的非通配回调地址白名单（`uri_allow_list`）**：仅为明确可信来源（`https://atoms-demo-eta-virid.vercel.app`、`NEXT_PUBLIC_APP_URL`、可选 `ALLOWED_AUTH_ORIGINS` 以及本地开发/测试固定端口 `http://localhost:3000`、`http://127.0.0.1:3000`、`http://127.0.0.1:3100`）配置精确回调路径 `/auth/callback` 与 `/auth/reset-password`（不再使用 `atoms-demo-*.vercel.app/**` 或 `/**` 通配符）。
+- 服务端 `/auth/callback` 同步校验明确来源白名单与精确内部路径，密码重置流程仅签发绑定用户 ID 的服务端签名 HttpOnly `atoms_recovery_session` Cookie 并一次性消费，拒绝 URL 参数伪造或普通登录会话直接重置。
 
 ### 3.2.2 首位管理员受控初始化
 
@@ -116,7 +122,7 @@ npm run admin:bootstrap -- --email your-verified-admin@example.com
 npm run admin:bootstrap
 ```
 
-脚本仅提升该精确匹配的已验证非匿名邮箱为 `admin`，并在 `admin_audit_logs` 写入 `bootstrap_admin` 审计记录。访问 `/admin` 与 `/api/admin/*` 时，服务端每次请求均校验登录态、启用状态与 `role === 'admin'`。
+脚本调用 Postgres 事务 RPC `admin_bootstrap_with_audit`，仅对该精确小写匹配的已验证非匿名邮箱原子提升为 `admin` 并在同一事务内写入 `bootstrap_admin` 审计记录（幂等）。访问 `/admin` 与 `/api/admin/*` 时，服务端每次请求均故障安全校验登录态、启用状态与 `role === 'admin'`。
 
 ### 3.3 本地开发与生产构建
 

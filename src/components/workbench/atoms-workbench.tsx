@@ -96,8 +96,10 @@ export function AtomsWorkbench() {
   } | null>(null);
 
   const activeProjectIdRef = useRef<string | null>(null);
+  const sessionEpochRef = useRef(0);
   const loadSeqRef = useRef(0);
   const projectLoadController = useRef<AbortController | null>(null);
+  const projectsListController = useRef<AbortController | null>(null);
   const projectDetails = useRef(new Map<string, ProjectDetailResponse>());
   const projectsListSeqRef = useRef(0);
   const inspectSeqRef = useRef(0);
@@ -141,6 +143,7 @@ export function AtomsWorkbench() {
   }, []);
 
   const loadProjectDetail = useCallback(async (projectId: string, open = false) => {
+    const epoch = sessionEpochRef.current;
     const seq = ++loadSeqRef.current;
     projectLoadController.current?.abort();
     const controller = new AbortController();
@@ -157,8 +160,9 @@ export function AtomsWorkbench() {
         cache: "no-store",
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]),
       });
+      if (epoch !== sessionEpochRef.current || seq !== loadSeqRef.current) return;
       if (!res.ok) {
-        if ([401, 404].includes(res.status) && seq === loadSeqRef.current) {
+        if ([401, 403, 404].includes(res.status)) {
           projectDetails.current.delete(projectId);
           setActiveProject(null);
           setProjectLoadError(true);
@@ -167,7 +171,7 @@ export function AtomsWorkbench() {
         throw new Error("项目加载失败");
       }
       const detail = (await res.json()) as ProjectDetailResponse;
-      if (seq !== loadSeqRef.current) return;
+      if (epoch !== sessionEpochRef.current || seq !== loadSeqRef.current) return;
 
       const cache = projectDetails.current;
       cache.delete(projectId);
@@ -178,57 +182,114 @@ export function AtomsWorkbench() {
       }
       applyProjectDetail(detail);
     } catch {
-      if (open && !cached && seq === loadSeqRef.current) setProjectLoadError(true);
+      if (open && !cached && epoch === sessionEpochRef.current && seq === loadSeqRef.current) {
+        setProjectLoadError(true);
+      }
     } finally {
       if (projectLoadController.current === controller) projectLoadController.current = null;
     }
   }, [applyProjectDetail]);
 
-  const refreshProjectsList = useCallback(async (): Promise<{
+  const refreshProjectsList = useCallback(async (expectedEpoch?: number): Promise<{
     projects: ProjectListItem[];
     account: CurrentAccountInfo | null;
-  }> => {
+  } | null> => {
+    const epoch = expectedEpoch ?? sessionEpochRef.current;
     const seq = ++projectsListSeqRef.current;
-    const res = await fetch("/api/projects", { cache: "no-store" });
-    if (res.status === 403) {
-      const body = (await res.json().catch(() => ({}))) as {
-        code?: string;
-        message?: string;
-      };
-      if (body.code === "ACCOUNT_DISABLED") {
-        const supabase = getSupabaseBrowserClient();
-        await supabase.auth.signOut().catch(() => {});
-        setAccount(null);
-        setDisabledMessage(
-          body.message || "该账号已被管理员停用，无法继续使用受保护功能。"
-        );
-        throw new Error("ACCOUNT_DISABLED");
+    projectsListController.current?.abort();
+    const controller = new AbortController();
+    projectsListController.current = controller;
+
+    try {
+      const res = await fetch("/api/projects", {
+        cache: "no-store",
+        signal: controller.signal,
+      });
+
+      // Discard stale responses from superseded sessions/requests BEFORE handling 403 or updating state
+      if (epoch !== sessionEpochRef.current || seq !== projectsListSeqRef.current) {
+        return null;
       }
-    }
-    if (!res.ok) {
-      throw new Error("读取项目列表失败");
-    }
-    const data = (await res.json()) as {
-      projects: ProjectListItem[];
-      quota: QuotaStatus;
-      account?: CurrentAccountInfo;
-    };
-    if (seq === projectsListSeqRef.current) {
+
+      if (res.status === 403) {
+        const body = (await res.json().catch(() => ({}))) as {
+          code?: string;
+          message?: string;
+        };
+        if (epoch !== sessionEpochRef.current || seq !== projectsListSeqRef.current) {
+          return null;
+        }
+        if (body.code === "ACCOUNT_DISABLED") {
+          const supabase = getSupabaseBrowserClient();
+          await supabase.auth.signOut().catch(() => {});
+          if (epoch !== sessionEpochRef.current || seq !== projectsListSeqRef.current) {
+            return null;
+          }
+          setProjects([]);
+          setAccount(null);
+          setQuota({ usedToday: 0, dailyLimit: 20, remaining: 20 });
+          setDisabledMessage(
+            body.message || "该账号已被管理员停用，无法继续使用受保护功能。"
+          );
+          throw new Error("ACCOUNT_DISABLED");
+        }
+      }
+
+      if (!res.ok) {
+        const body = (await res.json().catch(() => ({}))) as { message?: string };
+        if (epoch !== sessionEpochRef.current || seq !== projectsListSeqRef.current) {
+          return null;
+        }
+        throw new Error(body.message || "读取项目列表失败");
+      }
+
+      const data = (await res.json()) as {
+        projects: ProjectListItem[];
+        quota: QuotaStatus;
+        account?: CurrentAccountInfo;
+      };
+      if (epoch !== sessionEpochRef.current || seq !== projectsListSeqRef.current) {
+        return null;
+      }
+
       setProjects(data.projects);
       setQuota(data.quota);
       if (data.account) {
         setAccount(data.account);
       }
+      return { projects: data.projects, account: data.account ?? null };
+    } catch (err) {
+      if (epoch !== sessionEpochRef.current || seq !== projectsListSeqRef.current) {
+        return null;
+      }
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return null;
+      }
+      throw err;
+    } finally {
+      if (projectsListController.current === controller) {
+        projectsListController.current = null;
+      }
     }
-    return { projects: data.projects, account: data.account ?? null };
   }, []);
 
   const resetLocalWorkspaceState = useCallback(() => {
+    sessionEpochRef.current += 1;
+    projectsListController.current?.abort();
+    projectsListController.current = null;
     projectLoadController.current?.abort();
+    projectLoadController.current = null;
     projectDetails.current.clear();
+    projectsListSeqRef.current += 1;
     loadSeqRef.current += 1;
     inspectSeqRef.current += 1;
     activeProjectIdRef.current = null;
+    setProjects([]);
+    setAccount(null);
+    setQuota({ usedToday: 0, dailyLimit: 20, remaining: 20 });
+    setDisabledMessage(null);
+    setRestoringProjects(new Set());
+    setIsGenerating(false);
     setSelectedProjectId(null);
     setActiveProject(null);
     setCurrentVersion(null);
@@ -247,6 +308,7 @@ export function AtomsWorkbench() {
 
   const initializeSessionAndLoad = useCallback(
     async (allowAnonymousAutoSignIn: boolean) => {
+      const epoch = sessionEpochRef.current;
       setAuthError(null);
       setDisabledMessage(null);
       setProjectsLoading(true);
@@ -256,6 +318,8 @@ export function AtomsWorkbench() {
           data: { session },
         } = await supabase.auth.getSession();
 
+        if (epoch !== sessionEpochRef.current) return;
+
         if (!session) {
           if (!allowAnonymousAutoSignIn) {
             setSignedOutMode(true);
@@ -264,6 +328,7 @@ export function AtomsWorkbench() {
             return;
           }
           const { error: signInErr } = await supabase.auth.signInAnonymously();
+          if (epoch !== sessionEpochRef.current) return;
           if (signInErr) {
             throw new Error(
               `访客身份建立失败（请确认 Supabase Anonymous Auth 已开启）：${signInErr.message}`
@@ -272,7 +337,11 @@ export function AtomsWorkbench() {
         }
 
         setSignedOutMode(false);
-        const { projects: list, account: loadedAccount } = await refreshProjectsList();
+        const listResult = await refreshProjectsList(epoch);
+        if (!listResult || epoch !== sessionEpochRef.current) {
+          return;
+        }
+        const { projects: list, account: loadedAccount } = listResult;
         setAuthReady(true);
 
         // If returning from guest email upgrade verification, prompt user to set password
@@ -304,10 +373,11 @@ export function AtomsWorkbench() {
           list[0]?.id ??
           null;
 
-        if (targetId) {
+        if (targetId && epoch === sessionEpochRef.current) {
           await loadProjectDetail(targetId, true);
         }
       } catch (err) {
+        if (epoch !== sessionEpochRef.current) return;
         if (err instanceof Error && err.message === "ACCOUNT_DISABLED") {
           return;
         }
@@ -315,7 +385,9 @@ export function AtomsWorkbench() {
           err instanceof Error ? err.message : "初始化工作台会话失败"
         );
       } finally {
-        setProjectsLoading(false);
+        if (epoch === sessionEpochRef.current) {
+          setProjectsLoading(false);
+        }
       }
     },
     [loadProjectDetail, refreshProjectsList]
@@ -360,19 +432,18 @@ export function AtomsWorkbench() {
   }, [initializeSessionAndLoad, resetLocalWorkspaceState]);
 
   const handleSignOut = useCallback(async () => {
-    const supabase = getSupabaseBrowserClient();
-    await supabase.auth.signOut();
     try {
       window.sessionStorage.setItem(SIGNED_OUT_STORAGE_KEY, "1");
       window.localStorage.removeItem(LAST_PROJECT_STORAGE_KEY);
     } catch {
       // ignore
     }
+    // Immediately invalidate in-flight requests and clear stale account/project state before signOut completes
     resetLocalWorkspaceState();
-    setProjects([]);
-    setAccount(null);
     setAuthReady(false);
     setSignedOutMode(true);
+    const supabase = getSupabaseBrowserClient();
+    await supabase.auth.signOut().catch(() => {});
   }, [resetLocalWorkspaceState]);
 
   const handleContinueAsGuest = async () => {
@@ -427,12 +498,16 @@ export function AtomsWorkbench() {
 
   const handleEnsureProject = useCallback(
     async (firstPrompt: string) => {
+      const epoch = sessionEpochRef.current;
       const selection = loadSeqRef.current;
       const res = await fetch("/api/projects", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ prompt: firstPrompt }),
       });
+      if (epoch !== sessionEpochRef.current) {
+        throw new Error("账号已切换，已取消当前项目操作。");
+      }
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { message?: string };
         throw new Error(body.message || "创建项目失败");
@@ -442,6 +517,9 @@ export function AtomsWorkbench() {
         version: VersionRecord;
         quota: QuotaStatus;
       };
+      if (epoch !== sessionEpochRef.current) {
+        throw new Error("账号已切换，已取消当前项目操作。");
+      }
       const projectItem: ProjectListItem = {
         ...data.project,
         version_count: data.version.version_number,
@@ -451,7 +529,7 @@ export function AtomsWorkbench() {
         projectItem,
         ...current.filter((project) => project.id !== projectItem.id),
       ]);
-      void refreshProjectsList().catch(() => {});
+      void refreshProjectsList(epoch).catch(() => {});
       if (selection !== loadSeqRef.current) {
         throw new Error("已切换项目。新建的项目已保存在项目列表中。");
       }
@@ -540,13 +618,15 @@ export function AtomsWorkbench() {
       savedVersionId?: string | null;
       quota?: QuotaStatus;
     }) => {
+      const epoch = sessionEpochRef.current;
       if (payload.quota) {
         setQuota(payload.quota);
       }
       projectDetails.current.delete(payload.projectId);
       await Promise.all([
-        refreshProjectsList().catch(() => {}),
-        activeProjectIdRef.current === payload.projectId
+        refreshProjectsList(epoch).catch(() => {}),
+        activeProjectIdRef.current === payload.projectId &&
+        epoch === sessionEpochRef.current
           ? loadProjectDetail(payload.projectId, true)
           : undefined,
       ]);
@@ -556,6 +636,7 @@ export function AtomsWorkbench() {
 
   const handleInspectVersion = async (versionId: string) => {
     if (!activeProject || activeProject.id !== activeProjectIdRef.current) return;
+    const epoch = sessionEpochRef.current;
     const targetProjectId = activeProject.id;
     const inspectSeq = ++inspectSeqRef.current;
 
@@ -566,8 +647,9 @@ export function AtomsWorkbench() {
     if (!res.ok) return;
     const data = (await res.json()) as { version: VersionRecord };
 
-    // Discard stale inspect response if the user switched projects, cleared inspect, or requested another version
+    // Discard stale inspect response if the user switched accounts, switched projects, cleared inspect, or requested another version
     if (
+      epoch !== sessionEpochRef.current ||
       activeProjectIdRef.current !== targetProjectId ||
       inspectSeqRef.current !== inspectSeq
     ) {
@@ -587,6 +669,7 @@ export function AtomsWorkbench() {
     ) {
       return;
     }
+    const epoch = sessionEpochRef.current;
     const targetProjectId = activeProject.id;
     inspectSeqRef.current += 1;
     setRestoringProjects((current) => new Set(current).add(targetProjectId));
@@ -597,6 +680,9 @@ export function AtomsWorkbench() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ targetVersionId }),
       });
+      if (epoch !== sessionEpochRef.current) {
+        return;
+      }
       if (!res.ok) {
         const body = (await res.json().catch(() => ({}))) as { message?: string };
         throw new Error(body.message || "版本恢复失败");
@@ -605,12 +691,18 @@ export function AtomsWorkbench() {
         project: ProjectRecord;
         version: VersionRecord;
       };
+      if (epoch !== sessionEpochRef.current) {
+        return;
+      }
 
       projectDetails.current.delete(targetProjectId);
-      const listRefresh = refreshProjectsList().catch(() => {
+      const listRefresh = refreshProjectsList(epoch).catch(() => {
         // The committed snapshot is available on the next successful reload.
       });
-      if (activeProjectIdRef.current === targetProjectId) {
+      if (
+        epoch === sessionEpochRef.current &&
+        activeProjectIdRef.current === targetProjectId
+      ) {
         inspectSeqRef.current += 1;
         setInspectedVersion(null);
         setActiveProject(data.project);
@@ -621,15 +713,20 @@ export function AtomsWorkbench() {
       }
       await listRefresh;
     } catch (err) {
-      if (activeProjectIdRef.current === targetProjectId) {
+      if (
+        epoch === sessionEpochRef.current &&
+        activeProjectIdRef.current === targetProjectId
+      ) {
         setPreviewError(err instanceof Error ? err.message : "版本恢复失败");
       }
     } finally {
-      setRestoringProjects((current) => {
-        const remaining = new Set(current);
-        remaining.delete(targetProjectId);
-        return remaining;
-      });
+      if (epoch === sessionEpochRef.current) {
+        setRestoringProjects((current) => {
+          const remaining = new Set(current);
+          remaining.delete(targetProjectId);
+          return remaining;
+        });
+      }
     }
   };
 

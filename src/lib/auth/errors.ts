@@ -99,8 +99,12 @@ export function formatAuthErrorZh(
     return "新密码不能与原密码相同，请更换新密码。";
   }
 
-  if (lower.includes("invalid_email") || lower.includes("unable to validate email")) {
-    return "邮箱格式不正确，请输入有效的电子邮箱地址。";
+  if (
+    lower.includes("invalid_email") ||
+    lower.includes("email_address_invalid") ||
+    lower.includes("unable to validate email")
+  ) {
+    return "邮箱格式不正确或当前测试域名暂不支持发信，请输入有效的真实电子邮箱地址。";
   }
 
   return rawMessage || "认证操作失败，请稍后重试。";

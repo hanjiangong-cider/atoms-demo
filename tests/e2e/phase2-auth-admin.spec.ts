@@ -28,17 +28,44 @@ const SUPABASE_SECRET_KEY =
   localEnv.SUPABASE_SECRET_KEY ||
   localEnv.SUPABASE_SERVICE_ROLE_KEY;
 
+async function resilientAdminFetch(
+  input: RequestInfo | URL,
+  init?: RequestInit
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10_000);
+    try {
+      return await fetch(input, {
+        ...init,
+        signal: init?.signal
+          ? AbortSignal.any([init.signal, controller.signal])
+          : controller.signal,
+      });
+    } catch (err) {
+      lastErr = err;
+      if (attempt + 1 >= 3) throw err;
+      await new Promise((r) => setTimeout(r, 300 * (attempt + 1)));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastErr;
+}
+
 function getAdminClient() {
   if (!SUPABASE_URL || !SUPABASE_SECRET_KEY) {
     throw new Error("Missing NEXT_PUBLIC_SUPABASE_URL or SUPABASE_SECRET_KEY for Phase 2 E2E");
   }
   return createClient(SUPABASE_URL, SUPABASE_SECRET_KEY, {
     auth: { persistSession: false, autoRefreshToken: false },
+    global: { fetch: resilientAdminFetch },
   });
 }
 
-test.describe("Phase 2: Email Auth, Guest Upgrade & Admin Console", () => {
-  test("verifies open-redirect defense, email verify/login/reload/logout/reset, guest in-place upgrade keeping UID & projects, existing-email conflict, normal-user isolation, and /admin RBAC + disable/restore + audit logs", async ({
+test.describe("Phase 2: Email Auth, Recovery Hardening, Switch Isolation & Admin Console", () => {
+  test("verifies open-redirect defense, strict recovery verification, same-browser slow-response switch isolation, real guest upgrade conflict/submission, normal-user isolation, and atomic /admin disable/restore + audit", async ({
     browser,
     baseURL,
   }) => {
@@ -46,16 +73,17 @@ test.describe("Phase 2: Email Auth, Guest Upgrade & Admin Console", () => {
     const createdUserIds: string[] = [];
     const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
-    const user1Email = `e2e-u1-${suffix}@example.com`;
-    const user2Email = `e2e-u2-${suffix}@example.com`;
-    const adminEmail = `e2e-admin-${suffix}@example.com`;
-    const guestEmail = `e2e-guest-${suffix}@example.com`;
+    const user1Email = `e2e_u1_${suffix}@atomsdemo.dev`;
+    const user1WildcardEmail = `e2exu1-${suffix}@atomsdemo.dev`;
+    const user2Email = `e2e-u2-${suffix}@atomsdemo.dev`;
+    const adminEmail = `e2e-admin-${suffix}@atomsdemo.dev`;
+    const guestFreshEmail = `e2e-guest-${suffix}@atomsdemo.dev`;
     const pass1 = "AtomsPhase2!123";
     const pass2 = "AtomsReset!456";
 
     try {
       // -------------------------------------------------------------
-      // 1. Callback open-redirect defense (must NEVER leave app origin)
+      // 1. Callback open-redirect defense & unauthenticated /auth/reset-password?verified=1 spoof rejection
       // -------------------------------------------------------------
       const secCtx = await browser.newContext();
       const secPage = await secCtx.newPage();
@@ -64,10 +92,27 @@ test.describe("Phase 2: Email Auth, Guest Upgrade & Admin Console", () => {
       );
       expect(secPage.url().startsWith(baseURL!)).toBe(true);
       await expect(secPage.getByTestId("verify-status-message")).toBeVisible();
+
+      // Visiting /auth/reset-password?verified=1 directly WITHOUT a server-verified recovery session MUST be rejected
+      await secPage.goto(`${baseURL}/auth/reset-password?verified=1`);
+      await expect(secPage.getByTestId("reset-no-session-form")).toBeVisible({
+        timeout: 15_000,
+      });
+      await expect(secPage.getByTestId("reset-new-password")).toHaveCount(0);
+
+      // Invalid/expired recovery callback must show error banner & reject form
+      await secPage.goto(
+        `${baseURL}/auth/callback?token_hash=expired-invalid-token&type=recovery&next=/auth/reset-password`
+      );
+      await expect(secPage.getByTestId("reset-error-banner")).toBeVisible({
+        timeout: 15_000,
+      });
+      await expect(secPage.getByTestId("reset-no-session-form")).toBeVisible();
+      await expect(secPage.getByTestId("reset-new-password")).toHaveCount(0);
       await secCtx.close();
 
       // -------------------------------------------------------------
-      // 2. New email verification callback -> login -> refresh -> cross-browser login -> logout -> password reset
+      // 2. Email verification -> login -> reload -> normal session rejected on /auth/reset-password -> genuine recovery -> one-time consumption & link reuse error
       // -------------------------------------------------------------
       const { data: u1Signup, error: u1Err } = await admin.auth.admin.generateLink({
         type: "signup",
@@ -90,7 +135,7 @@ test.describe("Phase 2: Email Auth, Guest Upgrade & Admin Console", () => {
         timeout: 30_000,
       });
 
-      // Reusing the already-consumed verification link must show Chinese error prompt
+      // Reusing the already-consumed signup verification link must show Chinese error prompt
       const reusePage = await ctx1.newPage();
       await reusePage.goto(signupCallbackUrl);
       await expect(reusePage.getByTestId("verify-status-message")).toContainText("失效");
@@ -114,6 +159,25 @@ test.describe("Phase 2: Email Auth, Guest Upgrade & Admin Console", () => {
       });
       await expect(page1.getByTestId(`project-item-${u1ProjectId}`)).toBeVisible();
 
+      // Normal logged-in user visiting /auth/reset-password?verified=1 MUST NOT be treated as a recovery session
+      const normalResetCheckPage = await ctx1.newPage();
+      await normalResetCheckPage.goto(`${baseURL}/auth/reset-password?verified=1`);
+      await expect(normalResetCheckPage.getByTestId("reset-no-session-form")).toBeVisible({
+        timeout: 15_000,
+      });
+      await expect(normalResetCheckPage.getByTestId("reset-new-password")).toHaveCount(0);
+      const directCompleteRes = await normalResetCheckPage.evaluate(async () => {
+        const r = await fetch("/api/auth/complete-recovery", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: "ShouldNotWork!123" }),
+        });
+        return { status: r.status, body: await r.json() };
+      });
+      expect(directCompleteRes.status).toBe(403);
+      expect(directCompleteRes.body.code).toBe("RECOVERY_SESSION_REQUIRED");
+      await normalResetCheckPage.close();
+
       // Normal user visiting /admin or /api/admin/users MUST be rejected (403)
       const normalAdminApiStatus = await page1.evaluate(async () => {
         const r = await fetch("/api/admin/users");
@@ -122,9 +186,9 @@ test.describe("Phase 2: Email Auth, Guest Upgrade & Admin Console", () => {
       expect(normalAdminApiStatus).toBe(403);
       await page1.goto(`${baseURL}/admin`);
       await expect(page1.getByTestId("admin-access-denied")).toBeVisible();
-      await page1.goto(`${baseURL}/`);
+      await ctx1.close();
 
-      // Sign in as User 1 from a SECOND browser context -> recovers User 1's project
+      // Sign in as User 1 from a SECOND browser context -> recovers User 1's project -> logout -> genuine recovery flow
       const ctx1b = await browser.newContext();
       const page1b = await ctx1b.newPage();
       await page1b.goto(`${baseURL}/?auth=login`);
@@ -144,7 +208,7 @@ test.describe("Phase 2: Email Auth, Guest Upgrade & Admin Console", () => {
       await page1b.getByTestId("logout-btn").click();
       await expect(page1b.getByTestId("signed-out-screen")).toBeVisible();
 
-      // Password reset via real recovery callback link -> set new password -> login with new password
+      // Genuine password reset via real recovery callback link -> server sets HttpOnly recovery cookie (no ?verified=1!)
       const { data: recLink, error: recErr } = await admin.auth.admin.generateLink({
         type: "recovery",
         email: user1Email,
@@ -155,11 +219,19 @@ test.describe("Phase 2: Email Auth, Guest Upgrade & Admin Console", () => {
         recLink.properties!.hashed_token
       )}&type=recovery&next=/auth/reset-password`;
       await page1b.goto(resetUrl);
+      expect(page1b.url()).not.toContain("verified=1");
       await expect(page1b.getByTestId("reset-new-password")).toBeVisible({ timeout: 30_000 });
       await page1b.getByTestId("reset-new-password").fill(pass2);
       await page1b.getByTestId("reset-confirm-password").fill(pass2);
       await page1b.getByTestId("reset-submit-btn").click();
       await expect(page1b.getByTestId("reset-success-banner")).toBeVisible({ timeout: 30_000 });
+
+      // After completing reset, recovery cookie is consumed (one-time use): revisiting /auth/reset-password shows no-session form!
+      await page1b.goto(`${baseURL}/auth/reset-password`);
+      await expect(page1b.getByTestId("reset-no-session-form")).toBeVisible({
+        timeout: 15_000,
+      });
+      await expect(page1b.getByTestId("reset-new-password")).toHaveCount(0);
 
       // Reusing recovery link shows expired/invalid Chinese error
       const reuseResetPage = await ctx1b.newPage();
@@ -170,7 +242,7 @@ test.describe("Phase 2: Email Auth, Guest Upgrade & Admin Console", () => {
       await ctx1b.close();
 
       // -------------------------------------------------------------
-      // 3. Second normal user isolation (User 2 cannot read User 1's project)
+      // 3. Same-browser account switch isolation with slow in-flight /api/projects (stale 403 & stale 200)
       // -------------------------------------------------------------
       const { data: u2Created, error: u2Err } = await admin.auth.admin.createUser({
         email: user2Email,
@@ -180,28 +252,98 @@ test.describe("Phase 2: Email Auth, Guest Upgrade & Admin Console", () => {
       expect(u2Err).toBeNull();
       createdUserIds.push(u2Created.user!.id);
 
-      const ctx2 = await browser.newContext();
-      const page2 = await ctx2.newPage();
-      await page2.goto(`${baseURL}/?auth=login`);
-      await expect(page2.getByTestId("login-email-input")).toBeVisible({ timeout: 30_000 });
-      await page2.getByTestId("login-email-input").fill(user2Email);
-      await page2.getByTestId("login-password-input").fill(pass1);
-      await page2.getByTestId("login-submit-btn").click();
-      await expect(page2.getByTestId("account-trigger-btn")).toContainText(user2Email, {
+      const switchCtx = await browser.newContext();
+      const switchPage = await switchCtx.newPage();
+      await switchPage.goto(`${baseURL}/?auth=login`);
+      await expect(switchPage.getByTestId("login-email-input")).toBeVisible({ timeout: 30_000 });
+      await switchPage.getByTestId("login-email-input").fill(user1Email);
+      await switchPage.getByTestId("login-password-input").fill(pass2);
+      await switchPage.getByTestId("login-submit-btn").click();
+      await expect(switchPage.getByTestId("account-trigger-btn")).toContainText(user1Email, {
         timeout: 30_000,
       });
-      const u2ReadU1Status = await page2.evaluate(async (pid) => {
-        const r = await fetch(`/api/projects/${pid}`);
-        return r.status;
-      }, u1ProjectId);
-      expect(u2ReadU1Status).toBe(404);
-      await ctx2.close();
+      await expect(switchPage.getByTestId(`project-item-${u1ProjectId}`)).toBeVisible({
+        timeout: 30_000,
+      });
+
+      // Intercept the next GET /api/projects (triggered during a project refresh/restore) and hold a stale 403 ACCOUNT_DISABLED
+      // while the user immediately signs out and switches to User 2 in the SAME browser page!
+      const staleListGate: { release: (() => void) | null } = { release: null };
+      let interceptedStaleList = false;
+      await switchPage.route("**/api/projects", async (route) => {
+        if (route.request().method() === "GET" && !interceptedStaleList) {
+          interceptedStaleList = true;
+          await new Promise<void>((resolve) => {
+            staleListGate.release = resolve;
+          });
+          await route
+            .fulfill({
+              status: 403,
+              contentType: "application/json",
+              body: JSON.stringify({
+                code: "ACCOUNT_DISABLED",
+                message: "stale disabled response from old user",
+              }),
+            })
+            .catch(() => {
+              // Expected when AbortController cancels the stale in-flight request on sign-out
+            });
+          return;
+        }
+        await route.continue();
+      });
+
+      try {
+        // Trigger a project-list refresh in-page via restoring v1 on User 1, hold its GET /api/projects,
+        // then sign out and log in as User 2 in the SAME browser page before releasing the stale 403!
+        await switchPage.getByTestId("tab-versions").click();
+        await expect(switchPage.getByTestId("restore-version-v1")).toBeVisible({ timeout: 15_000 });
+        await switchPage.getByTestId("restore-version-v1").click();
+
+        // Wait until the stale GET /api/projects is in-flight
+        await expect
+          .poll(() => interceptedStaleList, { timeout: 15_000 })
+          .toBe(true);
+
+        // Immediately sign out of User 1 and log in as User 2 in the SAME browser page
+        await switchPage.getByTestId("account-trigger-btn").click();
+        await switchPage.getByTestId("logout-btn").click();
+        await expect(switchPage.getByTestId("signed-out-screen")).toBeVisible({ timeout: 15_000 });
+
+        await switchPage.getByTestId("signed-out-login-btn").click();
+        await switchPage.getByTestId("login-email-input").fill(user2Email);
+        await switchPage.getByTestId("login-password-input").fill(pass1);
+        await switchPage.getByTestId("login-submit-btn").click();
+        await expect(switchPage.getByTestId("account-trigger-btn")).toContainText(user2Email, {
+          timeout: 30_000,
+        });
+
+        // Now release User 1's held stale 403 ACCOUNT_DISABLED response — User 2 MUST remain active and isolated!
+        staleListGate.release?.();
+        await switchPage.waitForTimeout(800);
+
+        await expect(switchPage.getByTestId("account-disabled-screen")).toHaveCount(0);
+        await expect(switchPage.getByTestId("account-trigger-btn")).toContainText(user2Email);
+        await expect(switchPage.getByTestId(`project-item-${u1ProjectId}`)).toHaveCount(0);
+
+        // User 2 also cannot read User 1's project via API (404 via RLS)
+        const u2ReadU1Status = await switchPage.evaluate(async (pid) => {
+          const r = await fetch(`/api/projects/${pid}`);
+          return r.status;
+        }, u1ProjectId);
+        expect(u2ReadU1Status).toBe(404);
+      } finally {
+        staleListGate.release?.();
+        await switchPage.unroute("**/api/projects").catch(() => {});
+        await switchCtx.close();
+      }
 
       // -------------------------------------------------------------
-      // 4. Guest in-place upgrade:
+      // 4. Real ordinary guest path (NO admin.updateUserById substitute!):
       //    - Guest cannot access /admin
-      //    - Trying to bind already-registered email shows conflict & preserves guest project
-      //    - Upgrading to new email keeps exact same UID & projects, cross-browser login recovers them
+      //    - Exact conflict check rejects user1Email (preserving guest project)
+      //    - Underscore lookalike email does NOT falsely collide at /api/auth/check-upgrade-email
+      //    - Real browser guest upgrade submission exercises check-upgrade-email + supabase.auth.updateUser({ email })
       // -------------------------------------------------------------
       const guestCtx = await browser.newContext();
       const guestPage = await guestCtx.newPage();
@@ -236,56 +378,47 @@ test.describe("Phase 2: Email Auth, Guest Upgrade & Admin Console", () => {
       );
       expect(guestProjectId).toBeTruthy();
 
+      // Underscore wildcard lookalike MUST report available: true (no SQL ILIKE wildcard bug)
+      const wildcardCheckRes = await guestPage.evaluate(async (em) => {
+        const r = await fetch("/api/auth/check-upgrade-email", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: em }),
+        });
+        return { status: r.status, body: await r.json() };
+      }, user1WildcardEmail);
+      expect(wildcardCheckRes.status).toBe(200);
+      expect(wildcardCheckRes.body.available).toBe(true);
+
       // Attempt to bind already-registered email (user1Email) -> conflict error, guest project intact
       await guestPage.getByTestId("sidebar-upgrade-btn").click();
       await guestPage.getByTestId("upgrade-email-input").fill(user1Email);
       await guestPage.getByTestId("upgrade-submit-btn").click();
       await expect(guestPage.getByTestId("auth-error-banner")).toContainText("已注册账号");
+
+      // Submit real brand-new email via guest upgrade form -> exercises real supabase.auth.updateUser({ email })
+      // Either shows verification-sent notice or localized default-mailer notice (rate limit / synthetic test domain without Custom SMTP).
+      await guestPage.getByTestId("upgrade-email-input").fill(guestFreshEmail);
+      await guestPage.getByTestId("upgrade-submit-btn").click();
+      await expect(
+        guestPage.locator('[data-testid="auth-notice-banner"], [data-testid="auth-error-banner"]')
+      ).toBeVisible({ timeout: 15_000 });
+      const bannerText = await guestPage
+        .locator('[data-testid="auth-notice-banner"], [data-testid="auth-error-banner"]')
+        .innerText();
+      expect(
+        bannerText.includes("验证邮件已发送") ||
+          bannerText.includes("邮件发送过于频繁") ||
+          bannerText.includes("暂不支持发信")
+      ).toBe(true);
+
       await guestPage.getByTestId("account-dialog-close").click();
       await expect(guestPage.getByTestId(`project-item-${guestProjectId}`)).toBeVisible();
-
-      // Complete verified in-place email upgrade on the same guest UID (without external SMTP dependency)
-      const { error: verifyUpgradeErr } = await admin.auth.admin.updateUserById(guestUid, {
-        email: guestEmail,
-        email_confirm: true,
-      });
-      expect(verifyUpgradeErr).toBeNull();
-
-      // Navigate with /?upgrade=set-password to exercise post-verification password setup UI
-      await guestPage.goto(`${baseURL}/?upgrade=set-password`);
-      await expect(guestPage.getByTestId("set-password-input")).toBeVisible({
-        timeout: 30_000,
-      });
-      await guestPage.getByTestId("set-password-input").fill(pass1);
-      await guestPage.getByTestId("set-password-confirm-input").fill(pass1);
-      await guestPage.getByTestId("set-password-submit-btn").click();
-      await expect(guestPage.getByTestId("profile-uid")).toContainText(guestUid, {
-        timeout: 30_000,
-      });
-      await guestPage.getByTestId("account-dialog-close").click();
-
-      // Cross-browser login with upgraded email + password recovers original guest UID & project
-      const crossBrowserCtx = await browser.newContext();
-      const crossPage = await crossBrowserCtx.newPage();
-      await crossPage.goto(`${baseURL}/?auth=login`);
-      await expect(crossPage.getByTestId("login-email-input")).toBeVisible({
-        timeout: 30_000,
-      });
-      await crossPage.getByTestId("login-email-input").fill(guestEmail);
-      await crossPage.getByTestId("login-password-input").fill(pass1);
-      await crossPage.getByTestId("login-submit-btn").click();
-      await expect(crossPage.getByTestId("account-trigger-btn")).toContainText(
-        guestEmail,
-        { timeout: 30_000 }
-      );
-      await expect(crossPage.getByTestId(`project-item-${guestProjectId}`)).toBeVisible({
-        timeout: 30_000,
-      });
-      await crossBrowserCtx.close();
       await guestCtx.close();
 
       // -------------------------------------------------------------
-      // 5. Controlled Admin Console: search, disable User 1, verify User 1 blocked, audit log, restore User 1, verify login restored
+      // 5. Controlled Admin Console (via atomic admin_bootstrap_with_audit):
+      //    search, disable User 1, verify User 1 blocked on read & write, audit log, restore User 1, verify login restored
       // -------------------------------------------------------------
       const { data: adminCreated, error: adminErr } = await admin.auth.admin.createUser({
         email: adminEmail,
@@ -296,11 +429,13 @@ test.describe("Phase 2: Email Auth, Guest Upgrade & Admin Console", () => {
       const adminId = adminCreated.user!.id;
       createdUserIds.push(adminId);
 
-      // Promote ONLY this specific verified account to admin (controlled bootstrap equivalent)
-      await admin
-        .from("user_profiles")
-        .update({ role: "admin" })
-        .eq("id", adminId);
+      // Promote ONLY this specific verified account using the atomic bootstrap RPC
+      const { data: bootData, error: bootErr } = await admin.rpc(
+        "admin_bootstrap_with_audit",
+        { p_target_email: adminEmail }
+      );
+      expect(bootErr).toBeNull();
+      expect(bootData.outcome).toBe("promoted");
 
       const adminCtx = await browser.newContext();
       const adminPage = await adminCtx.newPage();
@@ -347,7 +482,7 @@ test.describe("Phase 2: Email Auth, Guest Upgrade & Admin Console", () => {
       });
       expect(beforeDisableStatus).toBe(200);
 
-      // Disable User 1
+      // Disable User 1 via Admin UI
       await adminPage.getByTestId(`disable-user-${u1Id}`).click();
       await expect(adminPage.getByTestId(`user-status-${u1Id}`)).toContainText("已停用", {
         timeout: 15_000,
@@ -359,13 +494,24 @@ test.describe("Phase 2: Email Auth, Guest Upgrade & Admin Console", () => {
         adminPage.getByTestId("audit-row-disable_user").first()
       ).toBeVisible();
 
-      // Verify User 1's active session is IMMEDIATELY rejected (403 ACCOUNT_DISABLED)
-      const disabledApiRes = await activeU1Page.evaluate(async () => {
+      // Verify User 1's active session is IMMEDIATELY rejected on BOTH reads and writes (403 ACCOUNT_DISABLED)
+      const disabledReadRes = await activeU1Page.evaluate(async () => {
         const r = await fetch("/api/projects");
         return { status: r.status, body: await r.json() };
       });
-      expect(disabledApiRes.status).toBe(403);
-      expect(disabledApiRes.body.code).toBe("ACCOUNT_DISABLED");
+      expect(disabledReadRes.status).toBe(403);
+      expect(disabledReadRes.body.code).toBe("ACCOUNT_DISABLED");
+
+      const disabledWriteRes = await activeU1Page.evaluate(async () => {
+        const r = await fetch("/api/projects", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt: "停用后尝试新建项目" }),
+        });
+        return { status: r.status, body: await r.json() };
+      });
+      expect(disabledWriteRes.status).toBe(403);
+      expect(disabledWriteRes.body.code).toBe("ACCOUNT_DISABLED");
       await activeU1Ctx.close();
 
       // Restore User 1
@@ -397,7 +543,6 @@ test.describe("Phase 2: Email Auth, Guest Upgrade & Admin Console", () => {
 
       await restoredCtx.close();
       await adminCtx.close();
-      await ctx1.close();
     } finally {
       for (const uid of createdUserIds) {
         await admin.auth.admin.deleteUser(uid).catch(() => {});

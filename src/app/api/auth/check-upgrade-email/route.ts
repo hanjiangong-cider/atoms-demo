@@ -14,6 +14,7 @@ const checkEmailSchema = z.object({
 
 /**
  * Checks whether a target email already belongs to another registered account
+ * using exact case-insensitive equality (never SQL LIKE/ILIKE wildcard patterns)
  * before an anonymous visitor attempts in-place upgrade.
  * Prevents silent merge/overwrite and prompts the user to sign in instead.
  */
@@ -36,12 +37,10 @@ export async function POST(request: Request) {
 
   if (hasSupabaseAdminKey()) {
     const admin = getSupabaseAdminClient();
-    const { data: existing, error } = await admin
-      .from("user_profiles")
-      .select("id, email")
-      .ilike("email", normalizedEmail)
-      .neq("id", auth.user.id)
-      .maybeSingle();
+    const { data: exists, error } = await admin.rpc("is_email_registered_by_other", {
+      p_email: normalizedEmail,
+      p_current_uid: auth.user.id,
+    });
 
     if (error) {
       return NextResponse.json(
@@ -50,7 +49,7 @@ export async function POST(request: Request) {
       );
     }
 
-    if (existing) {
+    if (exists === true) {
       return NextResponse.json(
         {
           code: "EMAIL_ALREADY_REGISTERED",

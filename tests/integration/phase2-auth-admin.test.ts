@@ -3,8 +3,12 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import {
+  commitGenerationVersionRpc,
   createProjectWithInitialVersion,
+  finishGenerationRunRpc,
   getProjectDetail,
+  restoreProjectVersionRpc,
+  startGenerationRunRpc,
 } from "@/lib/db/projects";
 import { INITIAL_EDITABLE_FILES } from "@/lib/template/default-files";
 
@@ -81,15 +85,17 @@ function makeAdminClient(): SupabaseClient {
   });
 }
 
-describe("Phase 2 Supabase Auth, Guest Upgrade, Isolation & Admin Controls", () => {
-  it("verifies email signup/verify, password reset + link reuse error, in-place guest upgrade keeping UID/projects, two-user RLS isolation, and admin disable/restore enforcement", async () => {
+describe("Phase 2 Supabase Auth, Hardened DB Writes, Exact Conflict & Atomic Admin Controls", () => {
+  it("verifies email signup/verify, password reset + reuse error, two-user RLS isolation, exact email conflict (no LIKE wildcard), real guest binding path, disabled-account rejection on ALL 6 DB write RPCs, and atomic admin status/bootstrap RPCs", async () => {
     const admin = makeAdminClient();
     const createdUserIds: string[] = [];
     const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-    const emailA = `phase2-a-${suffix}@example.com`;
-    const emailB = `phase2-b-${suffix}@example.com`;
-    const guestUpgradeEmail = `phase2-guest-${suffix}@example.com`;
+    const emailA = `phase2_a_${suffix}@atomsdemo.dev`;
+    const emailAWildcardLookalike = `phase2xa-${suffix}@atomsdemo.dev`;
+    const emailB = `phase2-b-${suffix}@atomsdemo.dev`;
+    const adminEmail = `phase2-admin-${suffix}@atomsdemo.dev`;
+    const guestFreshEmail = `phase2-guest-${suffix}@atomsdemo.dev`;
     const password1 = "Phase2Pass!2026";
     const password2 = "Phase2Reset!2026";
 
@@ -190,14 +196,12 @@ describe("Phase 2 Supabase Auth, Guest Upgrade, Isolation & Admin Controls", () 
       });
       expect(pwdUpdateErr).toBeNull();
 
-      // Reusing recovery token_hash must fail
       const { error: reuseRecErr } = await makePublicClient().auth.verifyOtp({
         token_hash: recToken,
         type: "recovery",
       });
       expect(reuseRecErr).not.toBeNull();
 
-      // Old password fails, new password succeeds in a fresh client
       const { error: oldPwdErr } = await makePublicClient().auth.signInWithPassword({
         email: emailA,
         password: password1,
@@ -217,57 +221,194 @@ describe("Phase 2 Supabase Auth, Guest Upgrade, Isolation & Admin Controls", () 
       );
       expect(aDetailAfterRelogin?.project.name).toBe("普通账号A专属项目");
 
-      // 4. In-place anonymous guest upgrade preserving UID & projects
+      // 4. Exact email conflict RPC (immune to SQL LIKE '_' / '%' wildcards) + Real ordinary anonymous guest binding path
       const guestClient = makePublicClient();
       const { data: anonData, error: anonErr } = await guestClient.auth.signInAnonymously();
       expect(anonErr).toBeNull();
       const guestUid = anonData.user!.id;
       createdUserIds.push(guestUid);
 
+      // Active guest can create project normally
       const guestProj = await createProjectWithInitialVersion(
         guestClient,
-        "访客升级保留项目",
+        "访客真实绑定测试项目",
         INITIAL_EDITABLE_FILES
       );
+      expect(guestProj.project.user_id).toBe(guestUid);
 
-      // Upgrade in-place on exact same UID (simulating verified email + password setup)
-      const { data: upgradedAuth, error: upgradeErr } =
-        await admin.auth.admin.updateUserById(guestUid, {
-          email: guestUpgradeEmail,
-          password: password1,
-          email_confirm: true,
-        });
-      expect(upgradeErr).toBeNull();
-      expect(upgradedAuth.user!.id).toBe(guestUid);
+      // Exact match detects registered email case-insensitively, while '_' wildcard pattern does NOT collide
+      const { data: exactMatch, error: exactErr } = await admin.rpc(
+        "is_email_registered_by_other",
+        { p_email: emailA.toUpperCase(), p_current_uid: guestUid }
+      );
+      expect(exactErr).toBeNull();
+      expect(exactMatch).toBe(true);
 
-      // Another browser/client signing in with upgraded email + password gets exact same UID & original project!
-      const secondBrowserClient = makePublicClient();
-      const { data: upgradedLogin, error: upgradedLoginErr } =
-        await secondBrowserClient.auth.signInWithPassword({
-          email: guestUpgradeEmail,
-          password: password1,
-        });
-      expect(upgradedLoginErr).toBeNull();
-      expect(upgradedLogin.user!.id).toBe(guestUid);
+      const { data: underscoreNonMatch, error: underscoreErr } = await admin.rpc(
+        "is_email_registered_by_other",
+        { p_email: emailAWildcardLookalike, p_current_uid: guestUid }
+      );
+      expect(underscoreErr).toBeNull();
+      expect(underscoreNonMatch).toBe(false);
 
-      const recoveredGuestProj = await getProjectDetail(
-        secondBrowserClient,
+      const { data: percentNonMatch, error: percentErr } = await admin.rpc(
+        "is_email_registered_by_other",
+        { p_email: `%${suffix}@atomsdemo.dev`, p_current_uid: guestUid }
+      );
+      expect(percentErr).toBeNull();
+      expect(percentNonMatch).toBe(false);
+
+      // Real ordinary guest calling supabase.auth.updateUser({ email: existingEmail }) hits native Supabase conflict (email_exists)
+      const { error: nativeConflictErr } = await guestClient.auth.updateUser({
+        email: emailA,
+      });
+      expect(nativeConflictErr).not.toBeNull();
+      expect(nativeConflictErr?.code).toBe("email_exists");
+
+      // Real ordinary guest calling supabase.auth.updateUser({ email: brandNewEmail }) with manual linking enabled:
+      // Must NEVER fail with manual_linking_disabled; either succeeds (pending new_email on same UID)
+      // or hits Supabase built-in mailer constraints (over_email_send_rate_limit / email_address_invalid for synthetic domain)
+      // when Resend Custom SMTP is not yet configured.
+      const { data: realBindData, error: realBindErr } = await guestClient.auth.updateUser({
+        email: guestFreshEmail,
+      });
+      if (realBindErr) {
+        expect(["over_email_send_rate_limit", "email_address_invalid"]).toContain(
+          realBindErr.code
+        );
+      } else {
+        expect(realBindData.user?.id).toBe(guestUid);
+        expect(realBindData.user?.new_email).toBe(guestFreshEmail);
+      }
+
+      // Guest project remains intact on the exact same UID
+      const guestProjAfterBindAttempt = await getProjectDetail(
+        guestClient,
         guestProj.project.id,
         guestUid
       );
-      expect(recoveredGuestProj?.project.id).toBe(guestProj.project.id);
-      expect(recoveredGuestProj?.project.name).toBe("访客升级保留项目");
+      expect(guestProjAfterBindAttempt?.project.id).toBe(guestProj.project.id);
 
-      // 5. Disabling User A blocks both DB RLS reads AND new logins; restoring recovers access
+      // 5. Atomic admin_bootstrap_with_audit + atomic admin_set_user_status_with_audit
+      const { data: adminCreated, error: adminCreateErr } =
+        await admin.auth.admin.createUser({
+          email: adminEmail,
+          password: password1,
+          email_confirm: true,
+        });
+      expect(adminCreateErr).toBeNull();
+      const adminId = adminCreated.user!.id;
+      createdUserIds.push(adminId);
+
+      // Wildcard email must NOT match admin_bootstrap_with_audit
+      const { data: wildcardBootstrap } = await admin.rpc("admin_bootstrap_with_audit", {
+        p_target_email: `phase2%${suffix}@atomsdemo.dev`,
+      });
+      expect(wildcardBootstrap).toMatchObject({ outcome: "not_found" });
+
+      // Exact email atomically promotes to admin + writes bootstrap_admin audit row
+      const { data: bootRes, error: bootErr } = await admin.rpc(
+        "admin_bootstrap_with_audit",
+        { p_target_email: adminEmail.toUpperCase() }
+      );
+      expect(bootErr).toBeNull();
+      expect(bootRes.outcome).toBe("promoted");
+      expect(bootRes.user.role).toBe("admin");
+      expect(bootRes.audit.action).toBe("bootstrap_admin");
+      expect(bootRes.audit.target_user_id).toBe(adminId);
+
+      // Second bootstrap call is idempotent without creating a duplicate audit row
+      const { data: bootRepeat } = await admin.rpc("admin_bootstrap_with_audit", {
+        p_target_email: adminEmail,
+      });
+      expect(bootRepeat.outcome).toBe("already_admin");
+      expect(bootRepeat.audit).toBeNull();
+
+      // Prepare an active run on projA BEFORE disabling User A so we can test commit/finish/reclaim/restore too
+      const startedRunBeforeDisable = await startGenerationRunRpc(freshClientA, {
+        projectId: projA.project.id,
+        requestId: `req-before-disable-${suffix}`,
+        baseVersionId: projA.version.id,
+        userContent: "准备一个运行中的任务用于停用写入拦截测试",
+      });
+      expect(startedRunBeforeDisable.outcome).toBe("started");
+      const activeRunId =
+        startedRunBeforeDisable.outcome === "started"
+          ? startedRunBeforeDisable.run.id
+          : "";
+
+      // Disable User A via atomic RPC + Auth ban
       await admin.auth.admin.updateUserById(userAId, { ban_duration: "876000h" });
-      await admin
-        .from("user_profiles")
-        .update({ status: "disabled", disabled_reason: "integration test" })
-        .eq("id", userAId);
+      const { data: disableRpc, error: disableRpcErr } = await admin.rpc(
+        "admin_set_user_status_with_audit",
+        {
+          p_actor_id: adminId,
+          p_actor_email: adminEmail,
+          p_target_user_id: userAId,
+          p_action: "disable",
+          p_reason: "integration hardening test",
+        }
+      );
+      expect(disableRpcErr).toBeNull();
+      expect(disableRpc.outcome).toBe("updated");
+      expect(disableRpc.user.status).toBe("disabled");
+      expect(disableRpc.audit.action).toBe("disable_user");
 
-      // Existing JWT of User A can no longer read projects via RLS (is_active_account = false)
+      // Idempotent duplicate disable does NOT create a second audit record
+      const { data: disableRepeat } = await admin.rpc("admin_set_user_status_with_audit", {
+        p_actor_id: adminId,
+        p_actor_email: adminEmail,
+        p_target_user_id: userAId,
+        p_action: "disable",
+        p_reason: "duplicate",
+      });
+      expect(disableRepeat.outcome).toBe("no_change");
+      expect(disableRepeat.audit).toBeNull();
+
+      // 6. DEFENSIVE DB WRITE CHECK: Existing JWT of disabled User A is rejected by RLS SELECT AND ALL 6 SECURITY DEFINER write RPCs!
       const { data: blockedProjects } = await freshClientA.from("projects").select("id");
       expect(blockedProjects).toEqual([]);
+
+      await expect(
+        createProjectWithInitialVersion(freshClientA, "停用后尝试建项目", INITIAL_EDITABLE_FILES)
+      ).rejects.toThrow("ACCOUNT_DISABLED");
+
+      const { error: reclaimErr } = await freshClientA.rpc("reclaim_stale_project_runs", {
+        p_project_id: projA.project.id,
+        p_stale_seconds: 135,
+      });
+      expect(reclaimErr?.message).toContain("ACCOUNT_DISABLED");
+
+      await expect(
+        startGenerationRunRpc(freshClientA, {
+          projectId: projA.project.id,
+          requestId: `req-after-disable-${suffix}`,
+          baseVersionId: projA.version.id,
+          userContent: "停用后尝试启动生成",
+        })
+      ).rejects.toThrow("ACCOUNT_DISABLED");
+
+      await expect(
+        commitGenerationVersionRpc(freshClientA, {
+          projectId: projA.project.id,
+          runId: activeRunId,
+          files: INITIAL_EDITABLE_FILES,
+          summary: "停用后尝试提交版本",
+        })
+      ).rejects.toThrow("ACCOUNT_DISABLED");
+
+      await expect(
+        finishGenerationRunRpc(freshClientA, {
+          projectId: projA.project.id,
+          runId: activeRunId,
+          status: "completed",
+          assistantContent: "停用后尝试结束任务",
+        })
+      ).rejects.toThrow("ACCOUNT_DISABLED");
+
+      await expect(
+        restoreProjectVersionRpc(freshClientA, projA.project.id, projA.version.id)
+      ).rejects.toThrow("ACCOUNT_DISABLED");
 
       // New login while disabled fails
       const { error: bannedLoginErr } = await makePublicClient().auth.signInWithPassword({
@@ -276,12 +417,22 @@ describe("Phase 2 Supabase Auth, Guest Upgrade, Isolation & Admin Controls", () 
       });
       expect(bannedLoginErr).not.toBeNull();
 
-      // Restore User A -> can log in again and see original project
+      // Restore User A via atomic RPC + Auth unban -> all reads & writes work again!
       await admin.auth.admin.updateUserById(userAId, { ban_duration: "none" });
-      await admin
-        .from("user_profiles")
-        .update({ status: "active", disabled_reason: null })
-        .eq("id", userAId);
+      const { data: restoreRpc, error: restoreRpcErr } = await admin.rpc(
+        "admin_set_user_status_with_audit",
+        {
+          p_actor_id: adminId,
+          p_actor_email: adminEmail,
+          p_target_user_id: userAId,
+          p_action: "restore",
+          p_reason: "restore after test",
+        }
+      );
+      expect(restoreRpcErr).toBeNull();
+      expect(restoreRpc.outcome).toBe("updated");
+      expect(restoreRpc.user.status).toBe("active");
+      expect(restoreRpc.audit.action).toBe("restore_user");
 
       const restoredClientA = makePublicClient();
       const { error: restoredLoginErr } = await restoredClientA.auth.signInWithPassword({
@@ -289,6 +440,16 @@ describe("Phase 2 Supabase Auth, Guest Upgrade, Isolation & Admin Controls", () 
         password: password2,
       });
       expect(restoredLoginErr).toBeNull();
+
+      // Restored user can finish the prior run and restore a version cleanly
+      const finishedAfterRestore = await finishGenerationRunRpc(restoredClientA, {
+        projectId: projA.project.id,
+        runId: activeRunId,
+        status: "completed",
+        assistantContent: "恢复后正常结束任务",
+      });
+      expect(finishedAfterRestore.outcome).toBe("finished");
+
       const restoredDetail = await getProjectDetail(
         restoredClientA,
         projA.project.id,

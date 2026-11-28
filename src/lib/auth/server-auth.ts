@@ -14,8 +14,8 @@ export type ActiveAuthResult =
     }
   | {
       ok: false;
-      status: 401 | 403;
-      code: "UNAUTHORIZED" | "ACCOUNT_DISABLED";
+      status: 401 | 403 | 503;
+      code: "UNAUTHORIZED" | "ACCOUNT_DISABLED" | "ACCOUNT_STATUS_UNAVAILABLE";
       message: string;
     };
 
@@ -29,26 +29,18 @@ export type AdminAuthResult =
   | {
       ok: false;
       status: 401 | 403 | 503;
-      code: "UNAUTHORIZED" | "ACCOUNT_DISABLED" | "FORBIDDEN" | "ADMIN_NOT_CONFIGURED";
+      code:
+        | "UNAUTHORIZED"
+        | "ACCOUNT_DISABLED"
+        | "ACCOUNT_STATUS_UNAVAILABLE"
+        | "FORBIDDEN"
+        | "ADMIN_NOT_CONFIGURED";
       message: string;
     };
 
-function buildFallbackProfile(user: User): UserProfileRecord {
-  const isAnon = Boolean(user.is_anonymous || !user.email);
-  return {
-    id: user.id,
-    email: user.email ?? null,
-    is_anonymous: isAnon,
-    email_confirmed_at: user.email_confirmed_at ?? null,
-    role: "user",
-    status: "active",
-    disabled_at: null,
-    disabled_by: null,
-    disabled_reason: null,
-    created_at: user.created_at ?? new Date().toISOString(),
-    updated_at: user.updated_at ?? new Date().toISOString(),
-  };
-}
+export type ProfileLookupResult =
+  | { ok: true; profile: UserProfileRecord }
+  | { ok: false; reason: "query_error" | "missing_profile" };
 
 export function toCurrentAccountInfo(
   user: User,
@@ -68,39 +60,67 @@ export function toCurrentAccountInfo(
   };
 }
 
+/**
+ * Authoritatively fetches the user's profile row.
+ * Strictly fail-closed: any query error or missing profile row returns { ok: false }
+ * and NEVER synthesizes an active fallback profile.
+ */
 async function fetchUserProfile(
   supabase: SupabaseClient,
-  user: User
-): Promise<UserProfileRecord> {
-  // Prefer admin client if available so disabled status is authoritative even if RLS changes
+  userId: string
+): Promise<ProfileLookupResult> {
   if (hasSupabaseAdminKey()) {
     const admin = getSupabaseAdminClient();
-    const { data } = await admin
+    const { data, error } = await admin
       .from("user_profiles")
       .select("*")
-      .eq("id", user.id)
+      .eq("id", userId)
       .maybeSingle();
-    if (data) {
-      return data as UserProfileRecord;
+
+    if (error) {
+      return { ok: false, reason: "query_error" };
     }
+    if (!data) {
+      return { ok: false, reason: "missing_profile" };
+    }
+    return { ok: true, profile: data as UserProfileRecord };
   }
 
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from("user_profiles")
     .select("*")
-    .eq("id", user.id)
+    .eq("id", userId)
     .maybeSingle();
 
-  return (data as UserProfileRecord | null) ?? buildFallbackProfile(user);
+  if (error) {
+    return { ok: false, reason: "query_error" };
+  }
+  if (!data) {
+    return { ok: false, reason: "missing_profile" };
+  }
+  return { ok: true, profile: data as UserProfileRecord };
+}
+
+export interface ActiveAuthDeps {
+  getSession: () => Promise<{
+    supabase: SupabaseClient;
+    user: User | null;
+    banned?: boolean;
+  }>;
+  lookupProfile: (
+    supabase: SupabaseClient,
+    userId: string
+  ) => Promise<ProfileLookupResult>;
 }
 
 /**
- * Verifies authenticated Supabase user AND enforces that the account is not disabled.
+ * Pure, dependency-injectable auth resolver enforcing active status with fail-closed semantics.
  */
-export async function getActiveAuthenticatedContext(
-  request?: Request
+export async function resolveActiveAuthenticatedContext(
+  deps: ActiveAuthDeps
 ): Promise<ActiveAuthResult> {
-  const { supabase, user, banned } = await getAuthenticatedSupabase(request);
+  const { supabase, user, banned } = await deps.getSession();
+
   if (banned) {
     return {
       ok: false,
@@ -109,6 +129,7 @@ export async function getActiveAuthenticatedContext(
       message: "该账号已被管理员停用，无法继续使用受保护功能。",
     };
   }
+
   if (!user) {
     return {
       ok: false,
@@ -118,9 +139,25 @@ export async function getActiveAuthenticatedContext(
     };
   }
 
-  const profile = await fetchUserProfile(supabase, user);
+  let profileResult: ProfileLookupResult;
+  try {
+    profileResult = await deps.lookupProfile(supabase, user.id);
+  } catch {
+    profileResult = { ok: false, reason: "query_error" };
+  }
 
-  if (profile.status === "disabled") {
+  if (!profileResult.ok) {
+    return {
+      ok: false,
+      status: 503,
+      code: "ACCOUNT_STATUS_UNAVAILABLE",
+      message: "无法确认当前账号启用状态，为保障安全已拒绝本次访问，请稍后重试。",
+    };
+  }
+
+  const { profile } = profileResult;
+
+  if (profile.status !== "active") {
     return {
       ok: false,
       status: 403,
@@ -136,6 +173,18 @@ export async function getActiveAuthenticatedContext(
     profile,
     account: toCurrentAccountInfo(user, profile),
   };
+}
+
+/**
+ * Verifies authenticated Supabase user AND enforces that the account is confirmed active (fail-closed).
+ */
+export async function getActiveAuthenticatedContext(
+  request?: Request
+): Promise<ActiveAuthResult> {
+  return resolveActiveAuthenticatedContext({
+    getSession: () => getAuthenticatedSupabase(request),
+    lookupProfile: fetchUserProfile,
+  });
 }
 
 /**

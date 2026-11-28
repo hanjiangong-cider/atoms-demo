@@ -111,8 +111,9 @@ export function AccountDialog({
         throw new Error(body.message || "该账号已被管理员停用。");
       }
 
-      await onAuthChanged();
+      // Close login modal immediately once authenticated so workbench transition never leaves a stale modal overlay
       onClose();
+      await onAuthChanged();
     } catch (err) {
       setError(formatAuthErrorZh(err instanceof Error ? err : String(err)));
     } finally {
