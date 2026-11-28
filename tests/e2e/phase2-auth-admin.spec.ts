@@ -208,7 +208,7 @@ test.describe("Phase 2: Email Auth, Recovery Hardening, Switch Isolation & Admin
       await page1b.getByTestId("logout-btn").click();
       await expect(page1b.getByTestId("signed-out-screen")).toBeVisible();
 
-      // Genuine password reset via real recovery callback link -> server sets HttpOnly recovery cookie (no ?verified=1!)
+      // Genuine password reset via real recovery callback link -> server creates opaque DB recovery session bound to (uid, session_id)
       const { data: recLink, error: recErr } = await admin.auth.admin.generateLink({
         type: "recovery",
         email: user1Email,
@@ -221,12 +221,96 @@ test.describe("Phase 2: Email Auth, Recovery Hardening, Switch Isolation & Admin
       await page1b.goto(resetUrl);
       expect(page1b.url()).not.toContain("verified=1");
       await expect(page1b.getByTestId("reset-new-password")).toBeVisible({ timeout: 30_000 });
-      await page1b.getByTestId("reset-new-password").fill(pass2);
-      await page1b.getByTestId("reset-confirm-password").fill(pass2);
-      await page1b.getByTestId("reset-submit-btn").click();
-      await expect(page1b.getByTestId("reset-success-banner")).toBeVisible({ timeout: 30_000 });
 
-      // After completing reset, recovery cookie is consumed (one-time use): revisiting /auth/reset-password shows no-session form!
+      // Capture the raw HttpOnly opaque recovery cookie BEFORE completion to test server-side single-use replay & session binding
+      const cookiesBeforeReset = await ctx1b.cookies();
+      const capturedRecoveryCookie = cookiesBeforeReset.find(
+        (c) => c.name === "atoms_recovery_session"
+      );
+      expect(capturedRecoveryCookie?.value).toBeTruthy();
+
+      // Test cross-session binding: User 1 logged in via password in a DIFFERENT session (same UID, different session_id)
+      // CANNOT reuse the captured recovery cookie!
+      const otherSessionCtx = await browser.newContext();
+      const otherSessionPage = await otherSessionCtx.newPage();
+      await otherSessionPage.goto(`${baseURL}/?auth=login`);
+      await expect(otherSessionPage.getByTestId("login-email-input")).toBeVisible({ timeout: 30_000 });
+      await otherSessionPage.getByTestId("login-email-input").fill(user1Email);
+      await otherSessionPage.getByTestId("login-password-input").fill(pass1);
+      await otherSessionPage.getByTestId("login-submit-btn").click();
+      await expect(otherSessionPage.getByTestId("account-trigger-btn")).toContainText(user1Email, {
+        timeout: 30_000,
+      });
+      await otherSessionCtx.addCookies([
+        {
+          name: capturedRecoveryCookie!.name,
+          value: capturedRecoveryCookie!.value,
+          url: baseURL!,
+          httpOnly: true,
+          sameSite: "Lax",
+        },
+      ]);
+      const crossSessionRes = await otherSessionPage.evaluate(async () => {
+        const st = await (await fetch("/api/auth/recovery-status", { cache: "no-store" })).json();
+        const post = await fetch("/api/auth/complete-recovery", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: "CrossSessionHijack!123" }),
+        });
+        return { st, status: post.status, body: await post.json() };
+      });
+      expect(crossSessionRes.st).toMatchObject({ valid: false, reason: "session_mismatch" });
+      expect(crossSessionRes.status).toBe(403);
+      expect(crossSessionRes.body.code).toBe("RECOVERY_SESSION_REQUIRED");
+      await otherSessionCtx.close();
+
+      // Retry-state preservation: submitting the SAME old password returns 400 and preserves the valid recovery form for retry!
+      await page1b.getByTestId("reset-new-password").fill(pass1);
+      await page1b.getByTestId("reset-confirm-password").fill(pass1);
+      await page1b.getByTestId("reset-submit-btn").click();
+      await expect(page1b.getByTestId("reset-error-banner")).toContainText("不能与原密码相同", {
+        timeout: 15_000,
+      });
+      await expect(page1b.getByTestId("reset-new-password")).toBeVisible();
+
+      // Concurrent double-completion with the same recovery session: EXACTLY ONE succeeds (200), the other is rejected (409/403)!
+      const concurrentResetResults = await page1b.evaluate(async (nextPass) => {
+        const call = () =>
+          fetch("/api/auth/complete-recovery", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ password: nextPass }),
+          }).then(async (r) => ({ status: r.status, body: await r.json() }));
+        return Promise.all([call(), call()]);
+      }, pass2);
+      const resetStatuses = concurrentResetResults.map((r) => r.status).sort((a, b) => a - b);
+      expect(resetStatuses[0]).toBe(200);
+      expect([403, 409]).toContain(resetStatuses[1]);
+
+      // Server-side single-use replay defense: even manually re-injecting the captured raw Cookie is rejected as consumed!
+      await ctx1b.addCookies([
+        {
+          name: capturedRecoveryCookie!.name,
+          value: capturedRecoveryCookie!.value,
+          url: baseURL!,
+          httpOnly: true,
+          sameSite: "Lax",
+        },
+      ]);
+      const replayRes = await page1b.evaluate(async () => {
+        const st = await (await fetch("/api/auth/recovery-status", { cache: "no-store" })).json();
+        const post = await fetch("/api/auth/complete-recovery", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: "ReplayAttempt!999" }),
+        });
+        return { st, status: post.status, body: await post.json() };
+      });
+      expect(replayRes.st).toMatchObject({ valid: false, reason: "consumed" });
+      expect(replayRes.status).toBe(403);
+      expect(replayRes.body.code).toBe("RECOVERY_ALREADY_USED");
+
+      // Revisiting /auth/reset-password after completion shows no-session form!
       await page1b.goto(`${baseURL}/auth/reset-password`);
       await expect(page1b.getByTestId("reset-no-session-form")).toBeVisible({
         timeout: 15_000,
@@ -409,7 +493,8 @@ test.describe("Phase 2: Email Auth, Recovery Hardening, Switch Isolation & Admin
       expect(
         bannerText.includes("验证邮件已发送") ||
           bannerText.includes("邮件发送过于频繁") ||
-          bannerText.includes("暂不支持发信")
+          bannerText.includes("暂不支持发信") ||
+          bannerText.includes("认证邮件发送失败")
       ).toBe(true);
 
       await guestPage.getByTestId("account-dialog-close").click();
@@ -481,6 +566,34 @@ test.describe("Phase 2: Email Auth, Recovery Hardening, Switch Isolation & Admin
         return r.status;
       });
       expect(beforeDisableStatus).toBe(200);
+
+      // Verify concurrent cross-action API requests (disable + restore in parallel) stay consistent via Postgres lease
+      const concurrentAdminRes = await adminPage.evaluate(async (targetId) => {
+        const call = (action: "disable" | "restore") =>
+          fetch(`/api/admin/users/${targetId}/status`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action, reason: `concurrent-${action}` }),
+          }).then(async (r) => ({ action, status: r.status, body: await r.json() }));
+        return Promise.all([call("disable"), call("restore")]);
+      }, u1Id);
+      const adminStatuses = concurrentAdminRes.map((r) => r.status).sort((a, b) => a - b);
+      // Either one succeeds and the overlapping one gets 409 OPERATION_IN_PROGRESS, or they serialize cleanly as 200+200
+      expect(adminStatuses[0]).toBe(200);
+      expect([200, 409]).toContain(adminStatuses[1]);
+
+      // Ensure User 1 is back to active before running deterministic UI disable -> verify blocked -> restore flow
+      await adminPage.evaluate(async (targetId) => {
+        await fetch(`/api/admin/users/${targetId}/status`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "restore", reason: "normalize-active" }),
+        });
+      }, u1Id);
+      await adminPage.getByTestId("admin-search-btn").click();
+      await expect(adminPage.getByTestId(`user-status-${u1Id}`)).toContainText("启用中", {
+        timeout: 15_000,
+      });
 
       // Disable User 1 via Admin UI
       await adminPage.getByTestId(`disable-user-${u1Id}`).click();

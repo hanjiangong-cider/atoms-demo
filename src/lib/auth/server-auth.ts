@@ -9,6 +9,7 @@ export type ActiveAuthResult =
       ok: true;
       supabase: SupabaseClient;
       user: User;
+      sessionId: string | null;
       profile: UserProfileRecord;
       account: CurrentAccountInfo;
     }
@@ -105,6 +106,7 @@ export interface ActiveAuthDeps {
   getSession: () => Promise<{
     supabase: SupabaseClient;
     user: User | null;
+    sessionId?: string | null;
     banned?: boolean;
   }>;
   lookupProfile: (
@@ -119,7 +121,7 @@ export interface ActiveAuthDeps {
 export async function resolveActiveAuthenticatedContext(
   deps: ActiveAuthDeps
 ): Promise<ActiveAuthResult> {
-  const { supabase, user, banned } = await deps.getSession();
+  const { supabase, user, sessionId = null, banned } = await deps.getSession();
 
   if (banned) {
     return {
@@ -170,6 +172,7 @@ export async function resolveActiveAuthenticatedContext(
     ok: true,
     supabase,
     user,
+    sessionId,
     profile,
     account: toCurrentAccountInfo(user, profile),
   };

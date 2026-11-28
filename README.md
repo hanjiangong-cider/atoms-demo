@@ -86,6 +86,7 @@ npm ci
 - [supabase/migrations/0001_atoms_demo.sql](./supabase/migrations/0001_atoms_demo.sql)（第一阶段核心表与事务 RPC）
 - [supabase/migrations/0002_auth_accounts_and_admin.sql](./supabase/migrations/0002_auth_accounts_and_admin.sql)（第二阶段 `user_profiles`、`admin_audit_logs`、自动同步触发器与停用账号 SELECT RLS 校验）
 - [supabase/migrations/0003_phase2_hardening.sql](./supabase/migrations/0003_phase2_hardening.sql)（第二阶段加固：故障安全 `is_active_account`、全部 6 个 `SECURITY DEFINER` 写入 RPC 统一校验启用状态、精确邮箱冲突校验函数、原子化的管理员停用/恢复与初始化提权审计 RPC）
+- [supabase/migrations/0004_round2_consistency.sql](./supabase/migrations/0004_round2_consistency.sql)（第二阶段跨实例一致性：管理员状态变更分布式租约与权威对齐 RPC、服务端不透明一次性且绑定 `session_id` 的密码恢复会话表与原子消费 RPC）
 
 配置好 `SUPABASE_ACCESS_TOKEN` 与 `NEXT_PUBLIC_SUPABASE_URL` 后执行：
 

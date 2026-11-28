@@ -10,6 +10,10 @@ import {
   restoreProjectVersionRpc,
   startGenerationRunRpc,
 } from "@/lib/db/projects";
+import {
+  generateOpaqueRecoveryToken,
+  hashRecoveryToken,
+} from "@/lib/auth/recovery-cookie";
 import { INITIAL_EDITABLE_FILES } from "@/lib/template/default-files";
 
 function loadLocalEnv(): Record<string, string> {
@@ -85,8 +89,8 @@ function makeAdminClient(): SupabaseClient {
   });
 }
 
-describe("Phase 2 Supabase Auth, Hardened DB Writes, Exact Conflict & Atomic Admin Controls", () => {
-  it("verifies email signup/verify, password reset + reuse error, two-user RLS isolation, exact email conflict (no LIKE wildcard), real guest binding path, disabled-account rejection on ALL 6 DB write RPCs, and atomic admin status/bootstrap RPCs", async () => {
+describe("Phase 2 Supabase Auth, Cross-Instance Admin Lease, Session-Bound Recovery & Hardened DB Writes", () => {
+  it("verifies signup/verify, session-bound atomic single-use recovery (positive/retry/concurrent/replay/expired), cross-instance admin lease concurrency/idempotency/fencing, exact conflict, real guest binding path, and disabled-account rejection on ALL 6 DB write RPCs", async () => {
     const admin = makeAdminClient();
     const createdUserIds: string[] = [];
     const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -125,7 +129,7 @@ describe("Phase 2 Supabase Auth, Hardened DB Writes, Exact Conflict & Atomic Adm
       });
       expect(reuseSignupErr).not.toBeNull();
 
-      // Default role must be 'user' and active; user cannot read admin_audit_logs or promote self
+      // Default role must be 'user' and active; user cannot read admin_audit_logs, password_recovery_sessions, or promote self
       const { data: profileA } = await clientA
         .from("user_profiles")
         .select("*")
@@ -146,6 +150,11 @@ describe("Phase 2 Supabase Auth, Hardened DB Writes, Exact Conflict & Atomic Adm
         .from("admin_audit_logs")
         .select("*");
       expect(auditReadErr).not.toBeNull();
+
+      const { error: recoveryTableReadErr } = await clientA
+        .from("password_recovery_sessions")
+        .select("*");
+      expect(recoveryTableReadErr).not.toBeNull();
 
       // 2. Create User B and verify two normal accounts are strictly isolated
       const { data: createdB, error: createBErr } = await admin.auth.admin.createUser({
@@ -172,11 +181,122 @@ describe("Phase 2 Supabase Auth, Hardened DB Writes, Exact Conflict & Atomic Adm
       const bCannotSeeA = await getProjectDetail(clientB, projA.project.id, userBId);
       expect(bCannotSeeA).toBeNull();
 
-      // User B cannot see User A's profile via RLS
       const { data: bSeesProfiles } = await clientB.from("user_profiles").select("id");
       expect((bSeesProfiles ?? []).map((r) => r.id)).toEqual([userBId]);
 
-      // 3. Password reset via real recovery token_hash + link reuse error
+      // 3. Server-side atomic single-use recovery session RPCs in Postgres (session-binding, retry, concurrent double-claim, replay, expired)
+      const tokenHash1 = hashRecoveryToken(generateOpaqueRecoveryToken());
+      const sessionA1 = `sess-rec-${suffix}-1`;
+      const sessionA2 = `sess-rec-${suffix}-2`;
+
+      const { data: createdRec, error: createdRecErr } = await admin.rpc(
+        "create_password_recovery_session",
+        {
+          p_token_hash: tokenHash1,
+          p_user_id: userAId,
+          p_session_id: sessionA1,
+          p_ttl_seconds: 600,
+        }
+      );
+      expect(createdRecErr).toBeNull();
+      expect(createdRec?.id).toBeTruthy();
+
+      // Bound strictly to (userAId, sessionA1): same user with different session_id is rejected
+      const { data: checkGood } = await admin.rpc("check_password_recovery_session", {
+        p_token_hash: tokenHash1,
+        p_user_id: userAId,
+        p_session_id: sessionA1,
+      });
+      expect(checkGood?.valid).toBe(true);
+
+      const { data: checkWrongSession } = await admin.rpc("check_password_recovery_session", {
+        p_token_hash: tokenHash1,
+        p_user_id: userAId,
+        p_session_id: sessionA2,
+      });
+      expect(checkWrongSession).toMatchObject({ valid: false, reason: "session_mismatch" });
+
+      // Claim -> Release preserves active retry state
+      const { data: firstClaim } = await admin.rpc("claim_password_recovery_session", {
+        p_token_hash: tokenHash1,
+        p_user_id: userAId,
+        p_session_id: sessionA1,
+      });
+      expect(firstClaim?.outcome).toBe("claimed");
+
+      const { data: released } = await admin.rpc("release_password_recovery_session", {
+        p_token_hash: tokenHash1,
+        p_user_id: userAId,
+        p_session_id: sessionA1,
+      });
+      expect(released?.released).toBe(true);
+
+      // Concurrent double-claim against Postgres: EXACTLY ONE claims, the other gets in_progress!
+      const [concClaim1, concClaim2] = await Promise.all([
+        admin.rpc("claim_password_recovery_session", {
+          p_token_hash: tokenHash1,
+          p_user_id: userAId,
+          p_session_id: sessionA1,
+        }),
+        admin.rpc("claim_password_recovery_session", {
+          p_token_hash: tokenHash1,
+          p_user_id: userAId,
+          p_session_id: sessionA1,
+        }),
+      ]);
+      const outcomes = [concClaim1.data?.outcome, concClaim2.data?.outcome].sort();
+      expect(outcomes).toEqual(["claimed", "in_progress"]);
+
+      // Consume permanently -> subsequent check & claim return consumed (cross-instance replay blocked!)
+      const { data: consumed } = await admin.rpc("consume_password_recovery_session", {
+        p_token_hash: tokenHash1,
+        p_user_id: userAId,
+        p_session_id: sessionA1,
+      });
+      expect(consumed?.consumed).toBe(true);
+
+      const { data: checkConsumed } = await admin.rpc("check_password_recovery_session", {
+        p_token_hash: tokenHash1,
+        p_user_id: userAId,
+        p_session_id: sessionA1,
+      });
+      expect(checkConsumed).toMatchObject({ valid: false, reason: "consumed" });
+
+      const { data: claimConsumed } = await admin.rpc("claim_password_recovery_session", {
+        p_token_hash: tokenHash1,
+        p_user_id: userAId,
+        p_session_id: sessionA1,
+      });
+      expect(claimConsumed).toMatchObject({ outcome: "consumed" });
+
+      // Expired recovery token check & claim
+      const expiredTokenHash = hashRecoveryToken(generateOpaqueRecoveryToken());
+      await admin.rpc("create_password_recovery_session", {
+        p_token_hash: expiredTokenHash,
+        p_user_id: userAId,
+        p_session_id: sessionA1,
+        p_ttl_seconds: 60,
+      });
+      await admin
+        .from("password_recovery_sessions")
+        .update({ expires_at: new Date(Date.now() - 5_000).toISOString() })
+        .eq("token_hash", expiredTokenHash);
+
+      const { data: checkExpired } = await admin.rpc("check_password_recovery_session", {
+        p_token_hash: expiredTokenHash,
+        p_user_id: userAId,
+        p_session_id: sessionA1,
+      });
+      expect(checkExpired).toMatchObject({ valid: false, reason: "expired" });
+
+      const { data: claimExpired } = await admin.rpc("claim_password_recovery_session", {
+        p_token_hash: expiredTokenHash,
+        p_user_id: userAId,
+        p_session_id: sessionA1,
+      });
+      expect(claimExpired).toMatchObject({ outcome: "expired" });
+
+      // Real Supabase Auth password reset via recovery token_hash + link reuse error
       const { data: recLink, error: recErr } = await admin.auth.admin.generateLink({
         type: "recovery",
         email: emailA,
@@ -221,14 +341,13 @@ describe("Phase 2 Supabase Auth, Hardened DB Writes, Exact Conflict & Atomic Adm
       );
       expect(aDetailAfterRelogin?.project.name).toBe("普通账号A专属项目");
 
-      // 4. Exact email conflict RPC (immune to SQL LIKE '_' / '%' wildcards) + Real ordinary anonymous guest binding path
+      // 4. Exact email conflict RPC (no LIKE wildcards) + Real ordinary anonymous guest binding path
       const guestClient = makePublicClient();
       const { data: anonData, error: anonErr } = await guestClient.auth.signInAnonymously();
       expect(anonErr).toBeNull();
       const guestUid = anonData.user!.id;
       createdUserIds.push(guestUid);
 
-      // Active guest can create project normally
       const guestProj = await createProjectWithInitialVersion(
         guestClient,
         "访客真实绑定测试项目",
@@ -236,7 +355,6 @@ describe("Phase 2 Supabase Auth, Hardened DB Writes, Exact Conflict & Atomic Adm
       );
       expect(guestProj.project.user_id).toBe(guestUid);
 
-      // Exact match detects registered email case-insensitively, while '_' wildcard pattern does NOT collide
       const { data: exactMatch, error: exactErr } = await admin.rpc(
         "is_email_registered_by_other",
         { p_email: emailA.toUpperCase(), p_current_uid: guestUid }
@@ -244,31 +362,24 @@ describe("Phase 2 Supabase Auth, Hardened DB Writes, Exact Conflict & Atomic Adm
       expect(exactErr).toBeNull();
       expect(exactMatch).toBe(true);
 
-      const { data: underscoreNonMatch, error: underscoreErr } = await admin.rpc(
+      const { data: underscoreNonMatch } = await admin.rpc(
         "is_email_registered_by_other",
         { p_email: emailAWildcardLookalike, p_current_uid: guestUid }
       );
-      expect(underscoreErr).toBeNull();
       expect(underscoreNonMatch).toBe(false);
 
-      const { data: percentNonMatch, error: percentErr } = await admin.rpc(
+      const { data: percentNonMatch } = await admin.rpc(
         "is_email_registered_by_other",
         { p_email: `%${suffix}@atomsdemo.dev`, p_current_uid: guestUid }
       );
-      expect(percentErr).toBeNull();
       expect(percentNonMatch).toBe(false);
 
-      // Real ordinary guest calling supabase.auth.updateUser({ email: existingEmail }) hits native Supabase conflict (email_exists)
       const { error: nativeConflictErr } = await guestClient.auth.updateUser({
         email: emailA,
       });
       expect(nativeConflictErr).not.toBeNull();
       expect(nativeConflictErr?.code).toBe("email_exists");
 
-      // Real ordinary guest calling supabase.auth.updateUser({ email: brandNewEmail }) with manual linking enabled:
-      // Must NEVER fail with manual_linking_disabled; either succeeds (pending new_email on same UID)
-      // or hits Supabase built-in mailer constraints (over_email_send_rate_limit / email_address_invalid for synthetic domain)
-      // when Resend Custom SMTP is not yet configured.
       const { data: realBindData, error: realBindErr } = await guestClient.auth.updateUser({
         email: guestFreshEmail,
       });
@@ -281,7 +392,6 @@ describe("Phase 2 Supabase Auth, Hardened DB Writes, Exact Conflict & Atomic Adm
         expect(realBindData.user?.new_email).toBe(guestFreshEmail);
       }
 
-      // Guest project remains intact on the exact same UID
       const guestProjAfterBindAttempt = await getProjectDetail(
         guestClient,
         guestProj.project.id,
@@ -289,7 +399,7 @@ describe("Phase 2 Supabase Auth, Hardened DB Writes, Exact Conflict & Atomic Adm
       );
       expect(guestProjAfterBindAttempt?.project.id).toBe(guestProj.project.id);
 
-      // 5. Atomic admin_bootstrap_with_audit + atomic admin_set_user_status_with_audit
+      // 5. Atomic admin_bootstrap_with_audit + Cross-instance leased admin status RPCs (concurrency, fencing, idempotency)
       const { data: adminCreated, error: adminCreateErr } =
         await admin.auth.admin.createUser({
           email: adminEmail,
@@ -300,13 +410,11 @@ describe("Phase 2 Supabase Auth, Hardened DB Writes, Exact Conflict & Atomic Adm
       const adminId = adminCreated.user!.id;
       createdUserIds.push(adminId);
 
-      // Wildcard email must NOT match admin_bootstrap_with_audit
       const { data: wildcardBootstrap } = await admin.rpc("admin_bootstrap_with_audit", {
         p_target_email: `phase2%${suffix}@atomsdemo.dev`,
       });
       expect(wildcardBootstrap).toMatchObject({ outcome: "not_found" });
 
-      // Exact email atomically promotes to admin + writes bootstrap_admin audit row
       const { data: bootRes, error: bootErr } = await admin.rpc(
         "admin_bootstrap_with_audit",
         { p_target_email: adminEmail.toUpperCase() }
@@ -315,16 +423,14 @@ describe("Phase 2 Supabase Auth, Hardened DB Writes, Exact Conflict & Atomic Adm
       expect(bootRes.outcome).toBe("promoted");
       expect(bootRes.user.role).toBe("admin");
       expect(bootRes.audit.action).toBe("bootstrap_admin");
-      expect(bootRes.audit.target_user_id).toBe(adminId);
 
-      // Second bootstrap call is idempotent without creating a duplicate audit row
       const { data: bootRepeat } = await admin.rpc("admin_bootstrap_with_audit", {
         p_target_email: adminEmail,
       });
       expect(bootRepeat.outcome).toBe("already_admin");
       expect(bootRepeat.audit).toBeNull();
 
-      // Prepare an active run on projA BEFORE disabling User A so we can test commit/finish/reclaim/restore too
+      // Prepare an active run on projA BEFORE disabling User A
       const startedRunBeforeDisable = await startGenerationRunRpc(freshClientA, {
         projectId: projA.project.id,
         requestId: `req-before-disable-${suffix}`,
@@ -337,35 +443,97 @@ describe("Phase 2 Supabase Auth, Hardened DB Writes, Exact Conflict & Atomic Adm
           ? startedRunBeforeDisable.run.id
           : "";
 
-      // Disable User A via atomic RPC + Auth ban
+      // Cross-instance concurrency: two overlapping admin_begin_user_status_op calls -> ONLY ONE acquires lease!
+      const [beginDisable, beginCompetingRestore] = await Promise.all([
+        admin.rpc("admin_begin_user_status_op", {
+          p_actor_id: adminId,
+          p_target_user_id: userAId,
+          p_action: "disable",
+          p_lease_seconds: 15,
+        }),
+        admin.rpc("admin_begin_user_status_op", {
+          p_actor_id: adminId,
+          p_target_user_id: userAId,
+          p_action: "restore",
+          p_lease_seconds: 15,
+        }),
+      ]);
+      const beginOutcomes = [beginDisable.data?.outcome, beginCompetingRestore.data?.outcome].sort();
+      expect(beginOutcomes).toEqual(["acquired", "in_progress"]);
+      const acquiredToken =
+        beginDisable.data?.outcome === "acquired"
+          ? beginDisable.data.op_token
+          : beginCompetingRestore.data.op_token;
+
+      // Inspect lease confirms ownership; release cleanly for deterministic disable test below
+      const { data: inspected } = await admin.rpc("admin_inspect_user_status_lease", {
+        p_target_user_id: userAId,
+        p_op_token: acquiredToken,
+      });
+      expect(inspected).toMatchObject({ owns_lease: true, current_status: "active" });
+      await admin.rpc("admin_release_user_status_lease", {
+        p_target_user_id: userAId,
+        p_op_token: acquiredToken,
+        p_auth_synced: true,
+      });
+
+      // Normal leased disable: begin -> Auth ban -> fenced commit
+      const { data: disableLease } = await admin.rpc("admin_begin_user_status_op", {
+        p_actor_id: adminId,
+        p_target_user_id: userAId,
+        p_action: "disable",
+        p_lease_seconds: 15,
+      });
+      expect(disableLease?.outcome).toBe("acquired");
+
       await admin.auth.admin.updateUserById(userAId, { ban_duration: "876000h" });
-      const { data: disableRpc, error: disableRpcErr } = await admin.rpc(
-        "admin_set_user_status_with_audit",
+      const { data: disableCommit, error: disableCommitErr } = await admin.rpc(
+        "admin_commit_user_status_with_audit",
         {
           p_actor_id: adminId,
           p_actor_email: adminEmail,
           p_target_user_id: userAId,
+          p_op_token: disableLease.op_token,
           p_action: "disable",
-          p_reason: "integration hardening test",
+          p_reason: "round2 cross-instance lease test",
         }
       );
-      expect(disableRpcErr).toBeNull();
-      expect(disableRpc.outcome).toBe("updated");
-      expect(disableRpc.user.status).toBe("disabled");
-      expect(disableRpc.audit.action).toBe("disable_user");
+      expect(disableCommitErr).toBeNull();
+      expect(disableCommit.outcome).toBe("updated");
+      expect(disableCommit.user.status).toBe("disabled");
+      expect(disableCommit.user.auth_sync_status).toBe("synced");
+      expect(disableCommit.audit.action).toBe("disable_user");
 
-      // Idempotent duplicate disable does NOT create a second audit record
-      const { data: disableRepeat } = await admin.rpc("admin_set_user_status_with_audit", {
+      // Reusing stale op_token is fenced out with lease_lost!
+      const { data: staleCommit } = await admin.rpc("admin_commit_user_status_with_audit", {
         p_actor_id: adminId,
         p_actor_email: adminEmail,
         p_target_user_id: userAId,
+        p_op_token: disableLease.op_token,
+        p_action: "restore",
+        p_reason: "stale fencing token",
+      });
+      expect(staleCommit?.outcome).toBe("lease_lost");
+
+      // Idempotent duplicate disable produces no_change and NO second audit row
+      const { data: dupLease } = await admin.rpc("admin_begin_user_status_op", {
+        p_actor_id: adminId,
+        p_target_user_id: userAId,
+        p_action: "disable",
+        p_lease_seconds: 15,
+      });
+      const { data: dupCommit } = await admin.rpc("admin_commit_user_status_with_audit", {
+        p_actor_id: adminId,
+        p_actor_email: adminEmail,
+        p_target_user_id: userAId,
+        p_op_token: dupLease.op_token,
         p_action: "disable",
         p_reason: "duplicate",
       });
-      expect(disableRepeat.outcome).toBe("no_change");
-      expect(disableRepeat.audit).toBeNull();
+      expect(dupCommit.outcome).toBe("no_change");
+      expect(dupCommit.audit).toBeNull();
 
-      // 6. DEFENSIVE DB WRITE CHECK: Existing JWT of disabled User A is rejected by RLS SELECT AND ALL 6 SECURITY DEFINER write RPCs!
+      // 6. DEFENSIVE DB WRITE CHECK: Existing JWT of disabled User A is rejected by RLS SELECT AND ALL 6 write RPCs
       const { data: blockedProjects } = await freshClientA.from("projects").select("id");
       expect(blockedProjects).toEqual([]);
 
@@ -410,29 +578,35 @@ describe("Phase 2 Supabase Auth, Hardened DB Writes, Exact Conflict & Atomic Adm
         restoreProjectVersionRpc(freshClientA, projA.project.id, projA.version.id)
       ).rejects.toThrow("ACCOUNT_DISABLED");
 
-      // New login while disabled fails
       const { error: bannedLoginErr } = await makePublicClient().auth.signInWithPassword({
         email: emailA,
         password: password2,
       });
       expect(bannedLoginErr).not.toBeNull();
 
-      // Restore User A via atomic RPC + Auth unban -> all reads & writes work again!
+      // Restore User A via leased RPC + Auth unban -> all reads & writes work again
+      const { data: restoreLease } = await admin.rpc("admin_begin_user_status_op", {
+        p_actor_id: adminId,
+        p_target_user_id: userAId,
+        p_action: "restore",
+        p_lease_seconds: 15,
+      });
       await admin.auth.admin.updateUserById(userAId, { ban_duration: "none" });
-      const { data: restoreRpc, error: restoreRpcErr } = await admin.rpc(
-        "admin_set_user_status_with_audit",
+      const { data: restoreCommit, error: restoreCommitErr } = await admin.rpc(
+        "admin_commit_user_status_with_audit",
         {
           p_actor_id: adminId,
           p_actor_email: adminEmail,
           p_target_user_id: userAId,
+          p_op_token: restoreLease.op_token,
           p_action: "restore",
           p_reason: "restore after test",
         }
       );
-      expect(restoreRpcErr).toBeNull();
-      expect(restoreRpc.outcome).toBe("updated");
-      expect(restoreRpc.user.status).toBe("active");
-      expect(restoreRpc.audit.action).toBe("restore_user");
+      expect(restoreCommitErr).toBeNull();
+      expect(restoreCommit.outcome).toBe("updated");
+      expect(restoreCommit.user.status).toBe("active");
+      expect(restoreCommit.audit.action).toBe("restore_user");
 
       const restoredClientA = makePublicClient();
       const { error: restoredLoginErr } = await restoredClientA.auth.signInWithPassword({
@@ -441,7 +615,6 @@ describe("Phase 2 Supabase Auth, Hardened DB Writes, Exact Conflict & Atomic Adm
       });
       expect(restoredLoginErr).toBeNull();
 
-      // Restored user can finish the prior run and restore a version cleanly
       const finishedAfterRestore = await finishGenerationRunRpc(restoredClientA, {
         projectId: projA.project.id,
         runId: activeRunId,

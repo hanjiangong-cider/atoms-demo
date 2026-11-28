@@ -51,11 +51,18 @@ function ResetPasswordContent() {
         });
         const data = (await res.json().catch(() => ({ valid: false }))) as {
           valid?: boolean;
+          reason?: string;
           email?: string | null;
         };
         if (!cancelled) {
-          setHasRecoverySession(Boolean(res.ok && data.valid));
+          const isValid = Boolean(res.ok && data.valid);
+          setHasRecoverySession(isValid);
           setRecoveryEmail(data.email ?? null);
+          if (!isValid && data.reason === "expired") {
+            setError("密码重置会话已过期，请重新发送密码重置邮件。");
+          } else if (!isValid && data.reason === "consumed") {
+            setError("该密码重置链接已被使用，请重新发送密码重置邮件。");
+          }
         }
       } catch {
         if (!cancelled) {
@@ -98,7 +105,11 @@ function ResetPasswordContent() {
         message?: string;
       };
       if (!res.ok) {
-        if (body.code === "RECOVERY_SESSION_REQUIRED") {
+        if (
+          body.code === "RECOVERY_SESSION_REQUIRED" ||
+          body.code === "RECOVERY_ALREADY_USED" ||
+          body.code === "RECOVERY_EXPIRED"
+        ) {
           setHasRecoverySession(false);
         }
         throw new Error(body.message || "重置密码失败，请重试。");

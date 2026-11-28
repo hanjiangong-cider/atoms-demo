@@ -2,6 +2,7 @@ import { createServerClient } from "@supabase/ssr";
 import { createClient, type SupabaseClient, type User } from "@supabase/supabase-js";
 import { cookies } from "next/headers";
 import { supabaseServerFetch } from "@/lib/supabase/resilient-fetch";
+import { extractSessionIdFromAccessToken } from "@/lib/auth/recovery-cookie";
 
 export function getSupabasePublicConfig() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -46,12 +47,13 @@ function isBannedAuthError(error: { code?: string; message?: string } | null): b
 }
 
 /**
- * Resolves the verified Supabase user from either Bearer token (for API clients / tests)
- * or SSR session cookies (for browser workbench).
+ * Resolves the verified Supabase user (and exact auth `session_id`) from either Bearer token
+ * or SSR session cookies. Always verifies identity via `auth.getUser()` against Supabase Auth.
  */
 export async function getAuthenticatedSupabase(request?: Request): Promise<{
   supabase: SupabaseClient;
   user: User | null;
+  sessionId: string | null;
   banned?: boolean;
 }> {
   const authHeader = request?.headers.get("authorization");
@@ -72,15 +74,28 @@ export async function getAuthenticatedSupabase(request?: Request): Promise<{
     });
     const { data, error } = await supabase.auth.getUser(token);
     if (error || !data.user) {
-      return { supabase, user: null, banned: isBannedAuthError(error) };
+      return { supabase, user: null, sessionId: null, banned: isBannedAuthError(error) };
     }
-    return { supabase, user: data.user };
+    return {
+      supabase,
+      user: data.user,
+      sessionId: extractSessionIdFromAccessToken(token),
+    };
   }
 
   const supabase = await createSupabaseServerClient();
   const { data, error } = await supabase.auth.getUser();
   if (error || !data.user) {
-    return { supabase, user: null, banned: isBannedAuthError(error) };
+    return { supabase, user: null, sessionId: null, banned: isBannedAuthError(error) };
   }
-  return { supabase, user: data.user };
+
+  const {
+    data: { session },
+  } = await supabase.auth.getSession();
+
+  return {
+    supabase,
+    user: data.user,
+    sessionId: extractSessionIdFromAccessToken(session?.access_token),
+  };
 }

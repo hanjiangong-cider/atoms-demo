@@ -3,10 +3,11 @@ import { z } from "zod";
 import { authErrorResponse, requireAdminContext } from "@/lib/auth/server-auth";
 import {
   executeAdminUserStatusChange,
-  type AdminStatusRpcResult,
+  type BeginStatusOpRpcResult,
+  type CommitStatusRpcResult,
+  type InspectLeaseRpcResult,
 } from "@/lib/admin/user-status-service";
 import { logSafeServerEvent } from "@/lib/agent/errors";
-import type { UserProfileRecord } from "@/lib/types";
 
 export const runtime = "nodejs";
 
@@ -49,14 +50,15 @@ export async function POST(
 
   const outcome = await executeAdminUserStatusChange(
     {
-      getTargetProfile: async (uid) => {
-        const { data, error } = await adminClient
-          .from("user_profiles")
-          .select("*")
-          .eq("id", uid)
-          .maybeSingle();
+      beginStatusOp: async (params) => {
+        const { data, error } = await adminClient.rpc("admin_begin_user_status_op", {
+          p_actor_id: params.actorId,
+          p_target_user_id: params.targetUserId,
+          p_action: params.action,
+          p_lease_seconds: params.leaseSeconds ?? 15,
+        });
         return {
-          data: (data as UserProfileRecord | null) ?? null,
+          data: (data as BeginStatusOpRpcResult | null) ?? null,
           error: error ? { message: error.message } : null,
         };
       },
@@ -66,19 +68,47 @@ export async function POST(
         });
         return { error: error ? { message: error.message } : null };
       },
-      commitStatusWithAuditRpc: async (params) => {
+      commitStatusWithAudit: async (params) => {
         const { data, error } = await adminClient.rpc(
-          "admin_set_user_status_with_audit",
+          "admin_commit_user_status_with_audit",
           {
             p_actor_id: params.actorId,
             p_actor_email: params.actorEmail,
             p_target_user_id: params.targetUserId,
+            p_op_token: params.opToken,
             p_action: params.action,
             p_reason: params.reason,
           }
         );
         return {
-          data: (data as AdminStatusRpcResult | null) ?? null,
+          data: (data as CommitStatusRpcResult | null) ?? null,
+          error: error ? { message: error.message } : null,
+        };
+      },
+      inspectStatusLease: async (params) => {
+        const { data, error } = await adminClient.rpc(
+          "admin_inspect_user_status_lease",
+          {
+            p_target_user_id: params.targetUserId,
+            p_op_token: params.opToken,
+          }
+        );
+        return {
+          data: (data as InspectLeaseRpcResult | null) ?? null,
+          error: error ? { message: error.message } : null,
+        };
+      },
+      releaseStatusLease: async (params) => {
+        const { data, error } = await adminClient.rpc(
+          "admin_release_user_status_lease",
+          {
+            p_target_user_id: params.targetUserId,
+            p_op_token: params.opToken,
+            p_auth_synced: params.authSynced,
+          }
+        );
+        return {
+          data: (data as { released: boolean } | null) ?? null,
           error: error ? { message: error.message } : null,
         };
       },

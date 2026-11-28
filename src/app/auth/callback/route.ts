@@ -1,16 +1,19 @@
 import { NextResponse, type NextRequest } from "next/server";
 import type { EmailOtpType } from "@supabase/supabase-js";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
+import { getSupabaseAdminClient, hasSupabaseAdminKey } from "@/lib/supabase/admin";
 import {
   resolveAllowedOriginFromRequest,
   sanitizeNextPath,
 } from "@/lib/auth/redirects";
 import {
   clearRecoveryCookieOptions,
-  createRecoveryCookieValue,
-  getRecoverySigningSecret,
+  extractSessionIdFromAccessToken,
+  generateOpaqueRecoveryToken,
+  hashRecoveryToken,
   hasRecoveryAmrClaim,
   RECOVERY_COOKIE_NAME,
+  RECOVERY_TTL_SECONDS,
   recoveryCookieOptions,
 } from "@/lib/auth/recovery-cookie";
 import { formatAuthErrorZh } from "@/lib/auth/errors";
@@ -40,16 +43,52 @@ function redirectWithClearedRecoveryCookie(dest: URL, origin: string): NextRespo
   return response;
 }
 
-function redirectWithRecoveryCookie(
-  dest: URL,
+/**
+ * Issues a server-side single-use opaque recovery token in Postgres bound strictly
+ * to the verified `(userId, sessionId)` pair and sets the HttpOnly cookie.
+ */
+async function redirectWithServerRecoverySession(
   origin: string,
-  userId: string
-): NextResponse {
-  const response = NextResponse.redirect(dest);
-  const signed = createRecoveryCookieValue(userId, getRecoverySigningSecret());
+  userId: string | undefined,
+  accessToken: string | undefined
+): Promise<NextResponse> {
+  const sessionId = extractSessionIdFromAccessToken(accessToken);
+
+  if (!userId || !sessionId || !hasSupabaseAdminKey()) {
+    const errorTarget = new URL("/auth/reset-password", origin);
+    errorTarget.searchParams.set("status", "error");
+    errorTarget.searchParams.set(
+      "message",
+      "密码重置会话校验失败，请重新发送密码重置邮件。"
+    );
+    return redirectWithClearedRecoveryCookie(errorTarget, origin);
+  }
+
+  const rawToken = generateOpaqueRecoveryToken();
+  const tokenHash = hashRecoveryToken(rawToken);
+  const admin = getSupabaseAdminClient();
+
+  const { error } = await admin.rpc("create_password_recovery_session", {
+    p_token_hash: tokenHash,
+    p_user_id: userId,
+    p_session_id: sessionId,
+    p_ttl_seconds: RECOVERY_TTL_SECONDS,
+  });
+
+  if (error) {
+    const errorTarget = new URL("/auth/reset-password", origin);
+    errorTarget.searchParams.set("status", "error");
+    errorTarget.searchParams.set(
+      "message",
+      "建立密码重置凭证失败，请重新发送密码重置邮件。"
+    );
+    return redirectWithClearedRecoveryCookie(errorTarget, origin);
+  }
+
+  const response = NextResponse.redirect(new URL("/auth/reset-password", origin));
   response.cookies.set(
     RECOVERY_COOKIE_NAME,
-    signed,
+    rawToken,
     recoveryCookieOptions(isHttpsOrigin(origin))
   );
   return response;
@@ -97,9 +136,9 @@ export async function GET(request: NextRequest) {
 
     if (safeNext.startsWith("/auth/reset-password")) {
       const userId = data.session?.user?.id ?? data.user?.id;
-      const isGenuineRecovery =
-        Boolean(userId) && hasRecoveryAmrClaim(data.session?.access_token);
-      if (!isGenuineRecovery || !userId) {
+      const accessToken = data.session?.access_token;
+      const isGenuineRecovery = Boolean(userId) && hasRecoveryAmrClaim(accessToken);
+      if (!isGenuineRecovery) {
         const errorTarget = new URL("/auth/reset-password", origin);
         errorTarget.searchParams.set("status", "error");
         errorTarget.searchParams.set(
@@ -108,11 +147,7 @@ export async function GET(request: NextRequest) {
         );
         return redirectWithClearedRecoveryCookie(errorTarget, origin);
       }
-      return redirectWithRecoveryCookie(
-        new URL("/auth/reset-password", origin),
-        origin,
-        userId
-      );
+      return redirectWithServerRecoverySession(origin, userId, accessToken);
     }
 
     return redirectWithClearedRecoveryCookie(new URL(safeNext, origin), origin);
@@ -138,20 +173,8 @@ export async function GET(request: NextRequest) {
 
     if (otpType === "recovery") {
       const userId = data.user?.id ?? data.session?.user?.id;
-      if (!userId) {
-        const errorTarget = new URL("/auth/reset-password", origin);
-        errorTarget.searchParams.set("status", "error");
-        errorTarget.searchParams.set(
-          "message",
-          "密码重置会话校验失败，请重新发送密码重置邮件。"
-        );
-        return redirectWithClearedRecoveryCookie(errorTarget, origin);
-      }
-      return redirectWithRecoveryCookie(
-        new URL("/auth/reset-password", origin),
-        origin,
-        userId
-      );
+      const accessToken = data.session?.access_token;
+      return redirectWithServerRecoverySession(origin, userId, accessToken);
     }
 
     if (safeNext.startsWith("/auth/reset-password")) {
