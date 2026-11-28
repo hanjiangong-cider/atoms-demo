@@ -30,6 +30,7 @@ interface ChatPanelProps {
   authReady: boolean;
   projectId: string | null;
   projectName: string | null;
+  draftRequest: number;
   currentVersionId: string | null;
   persistedMessages: MessageRecord[];
   latestRun: RunRecord | null;
@@ -88,6 +89,7 @@ export function ChatPanel({
   authReady,
   projectId,
   projectName,
+  draftRequest,
   currentVersionId,
   persistedMessages,
   latestRun,
@@ -114,15 +116,19 @@ export function ChatPanel({
   const baseVersionIdRef = useRef<string | null>(currentVersionId);
   baseVersionIdRef.current = currentVersionId;
   const justCreatedProjectIdRef = useRef<string | null>(null);
+  const streamProjectIdRef = useRef<string | null>(null);
+  const messagesProjectIdRef = useRef(projectId);
 
   const endOfMessagesRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const focusedDraft = useRef(0);
 
   const transport = useMemo(
     () =>
       new DefaultChatTransport({
         api: "/api/projects/__placeholder__/chat",
         fetch: async (_url, init) => {
-          const targetProjectId = projectIdRef.current;
+          const targetProjectId = streamProjectIdRef.current;
           if (!targetProjectId) {
             return new Response(
               JSON.stringify({ message: "未选中项目，请重试。" }),
@@ -149,67 +155,85 @@ export function ChatPanel({
       const p = part as unknown as { type?: string; data?: RunStreamEventData };
       if (!p || !p.data) return;
 
-      if (p.type === "data-run-status") {
+      const targetProjectId = streamProjectIdRef.current;
+      if (!targetProjectId) return;
+      const isCurrentProject = targetProjectId === projectIdRef.current;
+      const data = p.data;
+
+      if (p.type === "data-run-status" && isCurrentProject) {
         onSaveStatusChange("saving");
-      } else if (p.type === "data-version-saved") {
-        const d = p.data;
-        if (
-          d.savedVersionId &&
-          d.files &&
-          typeof d.versionNumber === "number" &&
-          projectIdRef.current
-        ) {
-          baseVersionIdRef.current = d.savedVersionId;
+      } else if (p.type === "data-version-saved" && isCurrentProject) {
+        if (data.savedVersionId && data.files && typeof data.versionNumber === "number") {
+          baseVersionIdRef.current = data.savedVersionId;
           onSaveStatusChange("saved");
           onVersionSaved({
-            projectId: projectIdRef.current,
-            versionId: d.savedVersionId,
-            versionNumber: d.versionNumber,
-            summary: d.versionSummary ?? "已保存新版本",
-            files: d.files,
+            projectId: targetProjectId,
+            versionId: data.savedVersionId,
+            versionNumber: data.versionNumber,
+            summary: data.versionSummary ?? "已保存新版本",
+            files: data.files,
           });
         }
       } else if (p.type === "data-run-finished") {
-        const d = p.data;
-        if (d.status === "completed") {
-          onSaveStatusChange("saved");
-          setLocalError(null);
-        } else if (d.status === "incomplete") {
-          onSaveStatusChange("incomplete");
-          setLocalError(d.errorMessage ?? "本轮未完成版本保存，已保留上一版本。");
-        } else if (d.status === "interrupted") {
-          onSaveStatusChange("interrupted");
-          setLocalError(d.errorMessage ?? "任务已中断，已保留上一版本，可点击重试。");
-        } else {
-          onSaveStatusChange("failed");
-          setLocalError(d.errorMessage ?? "生成失败，已保留上一版本，可点击重试。");
+        if (isCurrentProject) {
+          if (data.status === "completed") {
+            onSaveStatusChange("saved");
+            setLocalError(null);
+          } else if (data.status === "incomplete") {
+            onSaveStatusChange("incomplete");
+            setLocalError(data.errorMessage ?? "本轮未完成版本保存，已保留上一版本。");
+          } else if (data.status === "interrupted") {
+            onSaveStatusChange("interrupted");
+            setLocalError(data.errorMessage ?? "任务已中断，已保留上一版本，可点击重试。");
+          } else {
+            onSaveStatusChange("failed");
+            setLocalError(data.errorMessage ?? "生成失败，已保留上一版本，可点击重试。");
+          }
         }
-        if (projectIdRef.current) {
-          onRunFinished({
-            projectId: projectIdRef.current,
-            status: d.status,
-            savedVersionId: d.savedVersionId,
-            quota: d.quota,
-            errorMessage: d.errorMessage,
-          });
-        }
+        onRunFinished({
+          projectId: targetProjectId,
+          status: data.status,
+          savedVersionId: data.savedVersionId,
+          quota: data.quota,
+          errorMessage: data.errorMessage,
+        });
       }
     },
     onError: (err) => {
-      const msg = parseErrorText(err.message);
-      setLocalError(msg);
+      if (streamProjectIdRef.current !== projectIdRef.current) return;
+      setLocalError(parseErrorText(err.message));
       onSaveStatusChange("failed");
     },
   });
+
+  const visibleMessages = messagesProjectIdRef.current === projectId
+    ? messages
+    : toInitialUiMessages(persistedMessages);
 
   const isStreaming =
     status === "submitted" || status === "streaming" || isCreatingProject;
   const isBusy = isStreaming || Boolean(activeRun);
   const inputDisabled = !authReady || isBusy;
+  const isNewDraft = !projectId && draftRequest > 0;
+
+  useEffect(() => {
+    if (isNewDraft && !inputDisabled && focusedDraft.current !== draftRequest) {
+      inputRef.current?.focus();
+      focusedDraft.current = draftRequest;
+    }
+  }, [draftRequest, inputDisabled, isNewDraft]);
 
   useEffect(() => {
     onGeneratingChange(isBusy);
   }, [isBusy, onGeneratingChange]);
+
+  useEffect(() => {
+    if (projectId !== justCreatedProjectIdRef.current) {
+      setLastSubmittedPrompt(null);
+      setLocalError(null);
+      clearError();
+    }
+  }, [projectId, clearError]);
 
   // Synchronize persisted messages when switching projects or reloading project detail
   useEffect(() => {
@@ -225,6 +249,7 @@ export function ChatPanel({
     if (persistedMessages.length > 0 && justCreatedProjectIdRef.current === projectId) {
       justCreatedProjectIdRef.current = null;
     }
+    messagesProjectIdRef.current = projectId;
     setMessages(toInitialUiMessages(persistedMessages));
     if (
       latestRun &&
@@ -241,14 +266,14 @@ export function ChatPanel({
 
   useEffect(() => {
     endOfMessagesRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages.length, status]);
+  }, [visibleMessages.length, status]);
 
   const submitPrompt = async (
     text: string,
     options?: { mode?: "generate" | "repair"; compileError?: string }
   ) => {
     const trimmed = text.trim();
-    if (!trimmed || isBusy) return;
+    if (!trimmed || !authReady || isBusy || streamProjectIdRef.current) return;
 
     const mode = options?.mode ?? "generate";
     const compileError = options?.compileError;
@@ -282,18 +307,24 @@ export function ChatPanel({
     const requestId = generateRequestId();
     setInputValue("");
 
-    await sendMessage(
-      { text: trimmed },
-      {
-        body: {
-          requestId,
-          baseVersionId: targetBaseVersionId,
-          message: trimmed,
-          mode,
-          compileError,
-        },
-      }
-    );
+    streamProjectIdRef.current = targetProjectId;
+    messagesProjectIdRef.current = targetProjectId;
+    try {
+      await sendMessage(
+        { text: trimmed },
+        {
+          body: {
+            requestId,
+            baseVersionId: targetBaseVersionId,
+            message: trimmed,
+            mode,
+            compileError,
+          },
+        }
+      );
+    } finally {
+      streamProjectIdRef.current = null;
+    }
   };
 
   // Trigger repair request when user clicks "修复错误" in Sandpack preview
@@ -345,10 +376,10 @@ export function ChatPanel({
       <div className="flex items-center justify-between border-b border-[#1e2738] px-4 py-2.5">
         <div className="min-w-0">
           <div className="truncate text-sm font-semibold text-slate-100">
-            {projectName || "新建对话工作台"}
+            {projectName || (isNewDraft ? "新项目草稿" : "新建对话工作台")}
           </div>
           <div className="text-[11px] text-slate-400">
-            单 Agent 工具循环 · 最多 8 步 / 120 秒
+            {isNewDraft ? "发送第一条需求后，项目会出现在左侧列表。" : "单 Agent 工具循环 · 最多 8 步 / 120 秒"}
           </div>
         </div>
         {isBusy && (
@@ -361,7 +392,7 @@ export function ChatPanel({
 
       {/* Messages / Welcome */}
       <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
-        {messages.length === 0 ? (
+        {visibleMessages.length === 0 ? (
           <div className="space-y-4 pt-2">
             <div className="rounded-2xl border border-[#222d42] bg-[#111725] p-4">
               <div className="flex items-center gap-2 text-sm font-semibold text-white">
@@ -398,7 +429,7 @@ export function ChatPanel({
             </div>
           </div>
         ) : (
-          messages.map((msg) => {
+          visibleMessages.map((msg) => {
             const isUser = msg.role === "user";
             return (
               <div
@@ -509,6 +540,7 @@ export function ChatPanel({
       >
         <div className="space-y-2">
           <Textarea
+            ref={inputRef}
             value={inputValue}
             onChange={(e) => setInputValue(e.target.value)}
             onKeyDown={handleKeyDown}

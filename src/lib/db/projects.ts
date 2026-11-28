@@ -106,27 +106,21 @@ export async function getProjectDetail(
   projectId: string,
   userId: string
 ): Promise<ProjectDetailResponse | null> {
-  // First verify project exists and belongs to current user via RLS
-  const { data: project, error: projectErr } = await supabase
-    .from("projects")
+  const readRuns = () => supabase
+    .from("runs")
     .select("*")
-    .eq("id", projectId)
-    .maybeSingle();
+    .eq("project_id", projectId)
+    .order("created_at", { ascending: false })
+    .limit(10);
 
-  if (projectErr) {
-    throw new Error(`读取项目失败：${projectErr.message}`);
-  }
-  if (!project) {
-    return null;
-  }
-
-  // Reclaim any stale running tasks (> 135s) so interrupted tasks can be retried
-  await supabase.rpc("reclaim_stale_project_runs", {
-    p_project_id: projectId,
-    p_stale_seconds: STALE_RUN_SECONDS,
-  });
-
-  const [versionsRes, messagesRes, runsRes, currentVersionRes, quota] = await Promise.all([
+  // All detail reads use the authenticated client and are scoped by RLS.
+  const [projectRes, versionsRes, messagesRes, initialRuns, quota] = await Promise.all([
+    supabase
+      .from("projects")
+      .select("*, current_version:versions!projects_current_version_id_fkey(*)")
+      .eq("id", projectId)
+      .eq("user_id", userId)
+      .maybeSingle(),
     supabase
       .from("versions")
       .select(
@@ -139,30 +133,39 @@ export async function getProjectDetail(
       .select("*")
       .eq("project_id", projectId)
       .order("created_at", { ascending: true }),
-    supabase
-      .from("runs")
-      .select("*")
-      .eq("project_id", projectId)
-      .order("created_at", { ascending: false })
-      .limit(10),
-    project.current_version_id
-      ? supabase
-          .from("versions")
-          .select("*")
-          .eq("id", project.current_version_id)
-          .eq("project_id", projectId)
-          .maybeSingle()
-      : Promise.resolve({ data: null, error: null }),
+    readRuns(),
     getUserQuota(supabase, userId),
   ]);
 
-  const runs = (runsRes.data ?? []) as RunRecord[];
+  if (projectRes.error) throw new Error("读取项目失败");
+  if (!projectRes.data) return null;
+  if (versionsRes.error || messagesRes.error || initialRuns.error) {
+    throw new Error("读取项目详情失败");
+  }
+
+  const { current_version: currentVersion, ...project } = projectRes.data;
+  let runs = initialRuns.data as RunRecord[];
+
+  // The RPC locks the project row. Only call it for a running task past its deadline.
+  if (runs.some((run) =>
+    run.status === "running" &&
+    Date.parse(run.started_at) < Date.now() - STALE_RUN_SECONDS * 1_000
+  )) {
+    const { error } = await supabase.rpc("reclaim_stale_project_runs", {
+      p_project_id: projectId,
+      p_stale_seconds: STALE_RUN_SECONDS,
+    });
+    if (error) throw new Error("恢复项目任务状态失败");
+    const refreshed = await readRuns();
+    if (refreshed.error) throw new Error("读取项目任务状态失败");
+    runs = refreshed.data as RunRecord[];
+  }
   const activeRun = runs.find((r) => r.status === "running") ?? null;
   const latestRun = runs[0] ?? null;
 
   return {
     project: project as ProjectRecord,
-    currentVersion: (currentVersionRes.data as VersionRecord | null) ?? null,
+    currentVersion: currentVersion?.project_id === projectId ? currentVersion as VersionRecord : null,
     versions: (versionsRes.data ?? []) as VersionSummary[],
     messages: (messagesRes.data ?? []) as MessageRecord[],
     latestRun,

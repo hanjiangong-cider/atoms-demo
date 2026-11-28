@@ -36,6 +36,7 @@ import type {
 } from "@/lib/types";
 
 const LAST_PROJECT_STORAGE_KEY = "atoms-demo:last-project-id";
+const PROJECT_DETAIL_CACHE_LIMIT = 8;
 
 type MobilePane = "projects" | "chat" | "workspace";
 
@@ -68,7 +69,10 @@ export function AtomsWorkbench() {
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>("preview");
   const [mobilePane, setMobilePane] = useState<MobilePane>("chat");
   const [isGenerating, setIsGenerating] = useState(false);
-  const [isRestoring, setIsRestoring] = useState(false);
+  const [restoringProjects, setRestoringProjects] = useState<ReadonlySet<string>>(() => new Set());
+  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [draftRequest, setDraftRequest] = useState(0);
+  const [projectLoadError, setProjectLoadError] = useState(false);
   const [pendingRepairPrompt, setPendingRepairPrompt] = useState<{
     id: string;
     error: string;
@@ -76,32 +80,25 @@ export function AtomsWorkbench() {
 
   const activeProjectIdRef = useRef<string | null>(null);
   const loadSeqRef = useRef(0);
+  const projectLoadController = useRef<AbortController | null>(null);
+  const projectDetails = useRef(new Map<string, ProjectDetailResponse>());
+  const projectsListSeqRef = useRef(0);
+  const inspectSeqRef = useRef(0);
 
-  const loadProjectDetail = useCallback(async (projectId: string) => {
-    const seq = ++loadSeqRef.current;
-    activeProjectIdRef.current = projectId;
+  const isRestoring = selectedProjectId !== null && restoringProjects.has(selectedProjectId);
 
-    const res = await fetch(`/api/projects/${projectId}`, {
-      cache: "no-store",
-    });
-    if (!res.ok) {
-      return null;
-    }
-    const detail = (await res.json()) as ProjectDetailResponse;
+  const switchingProject = selectedProjectId !== null &&
+    selectedProjectId !== activeProject?.id;
+  const showProjectLoading = switchingProject && !projectLoadError;
 
-    // Guard against stale async responses after the user switched projects
-    if (seq !== loadSeqRef.current || activeProjectIdRef.current !== projectId) {
-      return null;
-    }
-
+  const applyProjectDetail = useCallback((detail: ProjectDetailResponse, fromCache = false) => {
     setActiveProject(detail.project);
     setCurrentVersion(detail.currentVersion);
-    setInspectedVersion(null);
     setVersions(detail.versions);
     setMessages(detail.messages);
     setLatestRun(detail.latestRun);
     setActiveRun(detail.activeRun);
-    setQuota(detail.quota);
+    if (!fromCache) setQuota(detail.quota);
 
     if (detail.activeRun) {
       setSaveStatus("saving");
@@ -120,14 +117,58 @@ export function AtomsWorkbench() {
     }
 
     try {
-      window.localStorage.setItem(LAST_PROJECT_STORAGE_KEY, projectId);
+      window.localStorage.setItem(LAST_PROJECT_STORAGE_KEY, detail.project.id);
     } catch {
       // Ignore storage errors
     }
-    return detail;
   }, []);
 
+  const loadProjectDetail = useCallback(async (projectId: string, open = false) => {
+    const seq = ++loadSeqRef.current;
+    projectLoadController.current?.abort();
+    const controller = new AbortController();
+    projectLoadController.current = controller;
+    activeProjectIdRef.current = projectId;
+    setSelectedProjectId(projectId);
+    if (open) setProjectLoadError(false);
+
+    const cached = open ? projectDetails.current.get(projectId) : undefined;
+    if (cached) applyProjectDetail(cached, true);
+
+    try {
+      const res = await fetch(`/api/projects/${projectId}`, {
+        cache: "no-store",
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]),
+      });
+      if (!res.ok) {
+        if ([401, 404].includes(res.status) && seq === loadSeqRef.current) {
+          projectDetails.current.delete(projectId);
+          setActiveProject(null);
+          setProjectLoadError(true);
+          return;
+        }
+        throw new Error("项目加载失败");
+      }
+      const detail = (await res.json()) as ProjectDetailResponse;
+      if (seq !== loadSeqRef.current) return;
+
+      const cache = projectDetails.current;
+      cache.delete(projectId);
+      if (!detail.activeRun) {
+        cache.set(projectId, detail);
+        const oldest = cache.keys().next().value;
+        if (cache.size > PROJECT_DETAIL_CACHE_LIMIT && oldest) cache.delete(oldest);
+      }
+      applyProjectDetail(detail);
+    } catch {
+      if (open && !cached && seq === loadSeqRef.current) setProjectLoadError(true);
+    } finally {
+      if (projectLoadController.current === controller) projectLoadController.current = null;
+    }
+  }, [applyProjectDetail]);
+
   const refreshProjectsList = useCallback(async (): Promise<ProjectListItem[]> => {
+    const seq = ++projectsListSeqRef.current;
     const res = await fetch("/api/projects", { cache: "no-store" });
     if (!res.ok) {
       throw new Error("读取项目列表失败");
@@ -136,8 +177,10 @@ export function AtomsWorkbench() {
       projects: ProjectListItem[];
       quota: QuotaStatus;
     };
-    setProjects(data.projects);
-    setQuota(data.quota);
+    if (seq === projectsListSeqRef.current) {
+      setProjects(data.projects);
+      setQuota(data.quota);
+    }
     return data.projects;
   }, []);
 
@@ -180,7 +223,7 @@ export function AtomsWorkbench() {
           null;
 
         if (targetId) {
-          await loadProjectDetail(targetId);
+          await loadProjectDetail(targetId, true);
         }
       } catch (err) {
         if (!cancelled) {
@@ -202,19 +245,26 @@ export function AtomsWorkbench() {
   }, [loadProjectDetail, refreshProjectsList]);
 
   const handleSelectProject = async (projectId: string) => {
-    if (projectId === activeProject?.id) {
+    if (projectId === activeProjectIdRef.current && !projectLoadError) {
       setMobilePane("chat");
       return;
     }
-    setPreviewStatus("loading");
-    setPreviewError(null);
-    await loadProjectDetail(projectId);
+    inspectSeqRef.current += 1;
+    setInspectedVersion(null);
+    setPendingRepairPrompt(null);
     setMobilePane("chat");
+    await loadProjectDetail(projectId, true);
   };
 
   const handleCreateNewDraft = () => {
+    setDraftRequest((current) => current + 1);
+    projectLoadController.current?.abort();
     loadSeqRef.current += 1;
+    setProjectLoadError(false);
+    inspectSeqRef.current += 1;
     activeProjectIdRef.current = null;
+    setSelectedProjectId(null);
+    setPendingRepairPrompt(null);
     setActiveProject(null);
     setCurrentVersion(null);
     setInspectedVersion(null);
@@ -235,6 +285,7 @@ export function AtomsWorkbench() {
 
   const handleEnsureProject = useCallback(
     async (firstPrompt: string) => {
+      const selection = loadSeqRef.current;
       const res = await fetch("/api/projects", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -249,8 +300,24 @@ export function AtomsWorkbench() {
         version: VersionRecord;
         quota: QuotaStatus;
       };
+      const projectItem: ProjectListItem = {
+        ...data.project,
+        version_count: data.version.version_number,
+        latest_summary: data.version.summary,
+      };
+      setProjects((current) => [
+        projectItem,
+        ...current.filter((project) => project.id !== projectItem.id),
+      ]);
+      void refreshProjectsList().catch(() => {});
+      if (selection !== loadSeqRef.current) {
+        throw new Error("已切换项目。新建的项目已保存在项目列表中。");
+      }
+
       loadSeqRef.current += 1;
+      inspectSeqRef.current += 1;
       activeProjectIdRef.current = data.project.id;
+      setSelectedProjectId(data.project.id);
       setActiveProject(data.project);
       setCurrentVersion(data.version);
       setInspectedVersion(null);
@@ -272,7 +339,6 @@ export function AtomsWorkbench() {
       } catch {
         // ignore
       }
-      void refreshProjectsList();
       return {
         projectId: data.project.id,
         baseVersionId: data.version.id,
@@ -280,6 +346,19 @@ export function AtomsWorkbench() {
     },
     [refreshProjectsList]
   );
+
+  const handleChatSaveStatusChange = (status: SaveStatus) => {
+    if (selectedProjectId === (activeProject?.id ?? null)) {
+      setSaveStatus(status);
+      if (status === "saving" && selectedProjectId) {
+        projectDetails.current.delete(selectedProjectId);
+        if (projectLoadController.current) {
+          projectLoadController.current.abort();
+          loadSeqRef.current += 1;
+        }
+      }
+    }
+  };
 
   const handleVersionSaved = useCallback(
     (payload: {
@@ -292,6 +371,7 @@ export function AtomsWorkbench() {
       if (activeProjectIdRef.current !== payload.projectId) {
         return;
       }
+      inspectSeqRef.current += 1;
       setInspectedVersion(null);
       setCurrentVersion((prev) => ({
         id: payload.versionId,
@@ -321,33 +401,56 @@ export function AtomsWorkbench() {
       if (payload.quota) {
         setQuota(payload.quota);
       }
-      await refreshProjectsList();
-      if (activeProjectIdRef.current === payload.projectId) {
-        await loadProjectDetail(payload.projectId);
-      }
+      projectDetails.current.delete(payload.projectId);
+      await Promise.all([
+        refreshProjectsList().catch(() => {}),
+        activeProjectIdRef.current === payload.projectId
+          ? loadProjectDetail(payload.projectId, true)
+          : undefined,
+      ]);
     },
     [loadProjectDetail, refreshProjectsList]
   );
 
   const handleInspectVersion = async (versionId: string) => {
-    if (!activeProject) return;
+    if (!activeProject || activeProject.id !== activeProjectIdRef.current) return;
+    const targetProjectId = activeProject.id;
+    const inspectSeq = ++inspectSeqRef.current;
+
     const res = await fetch(
-      `/api/projects/${activeProject.id}/versions/${versionId}`,
+      `/api/projects/${targetProjectId}/versions/${versionId}`,
       { cache: "no-store" }
     );
     if (!res.ok) return;
     const data = (await res.json()) as { version: VersionRecord };
+
+    // Discard stale inspect response if the user switched projects, cleared inspect, or requested another version
+    if (
+      activeProjectIdRef.current !== targetProjectId ||
+      inspectSeqRef.current !== inspectSeq
+    ) {
+      return;
+    }
+
     setInspectedVersion(data.version);
-    setPreviewStatus("loading");
-    setPreviewError(null);
     setWorkspaceTab("preview");
   };
 
   const handleRestoreVersion = async (targetVersionId: string) => {
-    if (!activeProject || isGenerating || isRestoring) return;
-    setIsRestoring(true);
+    if (
+      !activeProject ||
+      activeProject.id !== activeProjectIdRef.current ||
+      isGenerating ||
+      restoringProjects.has(activeProject.id)
+    ) {
+      return;
+    }
+    const targetProjectId = activeProject.id;
+    inspectSeqRef.current += 1;
+    setRestoringProjects((current) => new Set(current).add(targetProjectId));
+
     try {
-      const res = await fetch(`/api/projects/${activeProject.id}/restore`, {
+      const res = await fetch(`/api/projects/${targetProjectId}/restore`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ targetVersionId }),
@@ -360,21 +463,31 @@ export function AtomsWorkbench() {
         project: ProjectRecord;
         version: VersionRecord;
       };
-      setInspectedVersion(null);
-      setActiveProject(data.project);
-      setCurrentVersion(data.version);
-      setSaveStatus("saved");
-      setPreviewStatus("loading");
-      setPreviewError(null);
-      setWorkspaceTab("preview");
-      await Promise.all([
-        loadProjectDetail(activeProject.id),
-        refreshProjectsList(),
-      ]);
+
+      projectDetails.current.delete(targetProjectId);
+      const listRefresh = refreshProjectsList().catch(() => {
+        // The committed snapshot is available on the next successful reload.
+      });
+      if (activeProjectIdRef.current === targetProjectId) {
+        inspectSeqRef.current += 1;
+        setInspectedVersion(null);
+        setActiveProject(data.project);
+        setCurrentVersion(data.version);
+        setSaveStatus("saved");
+        setWorkspaceTab("preview");
+        await loadProjectDetail(targetProjectId);
+      }
+      await listRefresh;
     } catch (err) {
-      setPreviewError(err instanceof Error ? err.message : "版本恢复失败");
+      if (activeProjectIdRef.current === targetProjectId) {
+        setPreviewError(err instanceof Error ? err.message : "版本恢复失败");
+      }
     } finally {
-      setIsRestoring(false);
+      setRestoringProjects((current) => {
+        const remaining = new Set(current);
+        remaining.delete(targetProjectId);
+        return remaining;
+      });
     }
   };
 
@@ -487,7 +600,8 @@ export function AtomsWorkbench() {
             <Sparkles className="h-4 w-4" />
           </div>
           <span className="truncate text-sm font-semibold text-slate-100">
-            {activeProject?.name || "Atoms Demo 工作台"}
+            {projects.find((project) => project.id === selectedProjectId)?.name ||
+              activeProject?.name || "Atoms Demo 工作台"}
           </span>
           {!authReady && (
             <span className="text-xs text-slate-400">正在建立访客会话…</span>
@@ -496,8 +610,16 @@ export function AtomsWorkbench() {
 
         {/* Separate Save Status & Preview Status badges */}
         <div className="flex items-center gap-2 shrink-0">
-          {renderSaveBadge()}
-          {renderPreviewBadge()}
+          {switchingProject ? (
+            <Badge variant="secondary">
+              {showProjectLoading ? "正在切换" : "切换失败"}
+            </Badge>
+          ) : (
+            <>
+              {renderSaveBadge()}
+              {renderPreviewBadge()}
+            </>
+          )}
         </div>
       </header>
 
@@ -548,7 +670,8 @@ export function AtomsWorkbench() {
       <div className="flex flex-1 min-h-0 overflow-hidden">
         <ProjectSidebar
           projects={projects}
-          activeProjectId={activeProject?.id ?? null}
+          activeProjectId={selectedProjectId}
+          openingProjectId={showProjectLoading ? selectedProjectId : null}
           collapsed={sidebarCollapsed}
           loading={projectsLoading}
           quota={quota}
@@ -562,31 +685,52 @@ export function AtomsWorkbench() {
 
         <div
           className={cn(
-            "h-full min-h-0",
+            "relative h-full min-h-0",
             mobilePane === "chat" ? "flex w-full lg:w-auto" : "hidden lg:flex"
           )}
         >
-          <ChatPanel
-            authReady={authReady}
-            projectId={activeProject?.id ?? null}
-            projectName={activeProject?.name ?? null}
-            currentVersionId={currentVersion?.id ?? null}
-            persistedMessages={messages}
-            latestRun={latestRun}
-            activeRun={activeRun}
-            pendingRepairPrompt={pendingRepairPrompt}
-            onConsumeRepairPrompt={() => setPendingRepairPrompt(null)}
-            onEnsureProject={handleEnsureProject}
-            onSaveStatusChange={setSaveStatus}
-            onVersionSaved={handleVersionSaved}
-            onRunFinished={handleRunFinished}
-            onGeneratingChange={setIsGenerating}
-          />
+          {switchingProject && (
+            <div className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-3 bg-[#0d111a] px-4 text-sm text-slate-300">
+              {showProjectLoading ? (
+                <div role="status" data-testid="project-loading" className="flex items-center gap-2">
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  正在加载项目…
+                </div>
+              ) : (
+                <>
+                  <p role="alert">项目加载失败，请重试。</p>
+                  <Button variant="outline" onClick={() => void handleSelectProject(selectedProjectId)}>
+                    重试
+                  </Button>
+                </>
+              )}
+            </div>
+          )}
+          <div className={cn("flex min-h-0 w-full", switchingProject && "invisible")} inert={switchingProject}>
+            <ChatPanel
+              authReady={authReady && selectedProjectId === (activeProject?.id ?? null)}
+              projectId={activeProject?.id ?? null}
+              projectName={activeProject?.name ?? null}
+              draftRequest={draftRequest}
+              currentVersionId={currentVersion?.id ?? null}
+              persistedMessages={messages}
+              latestRun={latestRun}
+              activeRun={activeRun}
+              pendingRepairPrompt={pendingRepairPrompt}
+              onConsumeRepairPrompt={() => setPendingRepairPrompt(null)}
+              onEnsureProject={handleEnsureProject}
+              onSaveStatusChange={handleChatSaveStatusChange}
+              onVersionSaved={handleVersionSaved}
+              onRunFinished={handleRunFinished}
+              onGeneratingChange={setIsGenerating}
+            />
+          </div>
         </div>
 
         <div
           className={cn(
             "flex-1 min-w-0 min-h-0",
+            switchingProject && "invisible",
             mobilePane === "workspace" ? "flex" : "hidden lg:flex"
           )}
         >
@@ -614,9 +758,8 @@ export function AtomsWorkbench() {
             }}
             onInspectVersion={handleInspectVersion}
             onClearInspect={() => {
+              inspectSeqRef.current += 1;
               setInspectedVersion(null);
-              setPreviewStatus("loading");
-              setPreviewError(null);
             }}
             onRestoreVersion={handleRestoreVersion}
           />

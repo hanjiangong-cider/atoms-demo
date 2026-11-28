@@ -62,142 +62,158 @@ function formatSandpackError(msg: Record<string, unknown>): string {
   return `${loc}${title ? `${title}: ` : ""}${message || "预览编译或运行失败"}`.trim();
 }
 
-function SandpackStatusBridge({
-  versionKey,
-  providerKey,
-  editableFiles,
+function buildRuntimeIndexTsx(previewKey: string): string {
+  return `import React, { Component, useEffect, type ReactNode } from "react";
+import { createRoot } from "react-dom/client";
+import App from "./App";
+
+function report(type: string, message?: string) {
+  window.parent.postMessage({ type, message, previewKey: ${JSON.stringify(previewKey)} }, "*");
+}
+
+class PreviewBoundary extends Component<{ children: ReactNode }, { message: string }> {
+  state = { message: "" };
+
+  static getDerivedStateFromError(error: Error) {
+    return { message: String(error) };
+  }
+
+  componentDidCatch(error: Error) {
+    report("atoms-preview-error", String(error));
+  }
+
+  render() {
+    return this.state.message ? <pre>{this.state.message}</pre> : this.props.children;
+  }
+}
+
+function PreviewApp() {
+  useEffect(() => {
+    report("atoms-preview-rendered");
+  }, []);
+  return <App />;
+}
+
+window.addEventListener("error", (event) => {
+  report("atoms-preview-error", event.message);
+});
+window.addEventListener("unhandledrejection", (event) => {
+  report("atoms-preview-error", String(event.reason));
+});
+
+createRoot(document.getElementById("root")!).render(
+  <PreviewBoundary><PreviewApp /></PreviewBoundary>
+);
+`;
+}
+
+function PreviewStatusBridge({
+  previewKey,
+  host,
   onStatus,
 }: {
-  versionKey: string;
-  providerKey: string;
-  editableFiles: ProjectFiles;
+  previewKey: string;
+  host: { current: HTMLDivElement | null };
   onStatus: (status: PreviewStatus, error: string | null) => void;
 }) {
   const { sandpack, listen } = useSandpack();
-  const hasCompiledErrorRef = useRef(false);
-  const receivedAnyBundlerMsgRef = useRef(false);
-  const lastSyncedVersionRef = useRef<string | null>(null);
-  const lastEditablePathsRef = useRef<string[]>(Object.keys(editableFiles));
   const onStatusRef = useRef(onStatus);
   onStatusRef.current = onStatus;
-  const sandpackRef = useRef(sandpack);
-  sandpackRef.current = sandpack;
+  const status = useRef<PreviewStatus>("loading");
 
-  // Cold-boot unreachable timeout per iframe mount (providerKey)
   useEffect(() => {
-    receivedAnyBundlerMsgRef.current = false;
-    lastSyncedVersionRef.current = versionKey;
-    lastEditablePathsRef.current = Object.keys(editableFiles);
-
-    const timer = window.setTimeout(() => {
-      if (!receivedAnyBundlerMsgRef.current) {
-        onStatusRef.current(
-          "unreachable",
-          "Sandpack 外部预览沙箱加载超时或资源不可达，请检查网络连接后点击重载预览。"
-        );
+    onStatusRef.current("loading", null);
+    const timeout = window.setTimeout(() => {
+      if (status.current === "loading") {
+        onStatusRef.current("unreachable", "Sandpack 预览未能加载，请点击重载预览。");
       }
-    }, 46000);
+    }, 60_000);
+
+    const receive = (event: MessageEvent) => {
+      const iframe = host.current?.querySelector("iframe.sp-preview-iframe");
+      if (!(iframe instanceof HTMLIFrameElement) || iframe.contentWindow !== event.source) {
+        return;
+      }
+
+      const data = event.data;
+      if (!data || data.previewKey !== previewKey) return;
+      if (data.type === "atoms-preview-error") {
+        window.clearTimeout(timeout);
+        status.current = "error";
+        onStatusRef.current("error", typeof data.message === "string" ? data.message : "应用运行失败");
+      } else if (data.type === "atoms-preview-rendered" && status.current !== "error") {
+        window.clearTimeout(timeout);
+        status.current = "ready";
+        onStatusRef.current("ready", null);
+      }
+    };
+    window.addEventListener("message", receive);
 
     return () => {
-      window.clearTimeout(timer);
+      window.clearTimeout(timeout);
+      window.removeEventListener("message", receive);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [providerKey]);
+  }, [host, previewKey]);
 
-  // Hot-update files in-place once the bundler iframe is running, without tearing it down
   useEffect(() => {
-    if (lastSyncedVersionRef.current === versionKey) {
-      return;
-    }
-
-    hasCompiledErrorRef.current = false;
-    onStatusRef.current("loading", null);
-
-    if (sandpack.status !== "running") {
-      return;
-    }
-
-    const sp = sandpackRef.current;
-    const prevPaths = lastEditablePathsRef.current;
-    const nextPaths = Object.keys(editableFiles);
-
-    for (const oldPath of prevPaths) {
-      if (!(oldPath in editableFiles)) {
-        sp.deleteFile(oldPath, false);
-      }
-    }
-
-    for (const [k, v] of Object.entries(editableFiles)) {
-      sp.updateFile(k, v, true);
-    }
-
-    lastSyncedVersionRef.current = versionKey;
-    lastEditablePathsRef.current = nextPaths;
-  }, [versionKey, editableFiles, sandpack.status]);
-
-  // Re-attach listener once Sandpack transitions from idle/initial to running so the registered iframe client is observed
-  useEffect(() => {
-    const unsubscribe = listen((msg) => {
-      const m = msg as unknown as Record<string, unknown>;
-      const type = String(m.type ?? "");
-      if (type && type !== "resize") {
-        receivedAnyBundlerMsgRef.current = true;
-      }
-
-      if (type === "start") {
-        hasCompiledErrorRef.current = false;
+    return listen((message) => {
+      const details = message as unknown as Record<string, unknown>;
+      if (details.type === "start") {
+        status.current = "loading";
         onStatusRef.current("loading", null);
       } else if (
-        (type === "action" && m.action === "show-error") ||
-        type === "error"
+        details.type === "error" ||
+        details.action === "show-error" ||
+        (details.type === "done" && (details.compilatonError || details.compilationError))
       ) {
-        hasCompiledErrorRef.current = true;
-        onStatusRef.current("error", formatSandpackError(m));
-      } else if (type === "status") {
-        const st = String(m.status ?? "");
-        if (st === "timeout") {
-          onStatusRef.current(
-            "unreachable",
-            "Sandpack 预览沙箱响应超时，请点击重载预览重试。"
-          );
-        }
-      } else if (type === "done") {
-        const compError = Boolean(m.compilatonError || m.compilationError);
-        if (compError || hasCompiledErrorRef.current) {
-          if (!hasCompiledErrorRef.current) {
-            onStatusRef.current(
-              "error",
-              "应用编译失败，请查看错误详情或点击「修复错误」。"
-            );
-          }
-        } else {
-          onStatusRef.current("ready", null);
-        }
+        status.current = "error";
+        onStatusRef.current("error", formatSandpackError(details));
       }
     });
-
-    return () => {
-      unsubscribe();
-    };
-  }, [providerKey, listen, sandpack.status]);
+  }, [listen, sandpack.status]);
 
   useEffect(() => {
     if (sandpack.error) {
-      hasCompiledErrorRef.current = true;
-      receivedAnyBundlerMsgRef.current = true;
-      onStatusRef.current(
-        "error",
-        sandpack.error.message || "应用编译失败，请点击「修复错误」。"
-      );
+      status.current = "error";
+      onStatusRef.current("error", sandpack.error.message || "应用编译失败");
     } else if (sandpack.status === "timeout") {
-      onStatusRef.current(
-        "unreachable",
-        "Sandpack 外部预览沙箱加载超时或资源不可达，请点击重载预览。"
-      );
+      onStatusRef.current("unreachable", "Sandpack 预览未能加载，请点击重载预览。");
     }
   }, [sandpack.error, sandpack.status]);
 
   return null;
+}
+
+function SnapshotPreview({
+  previewKey,
+  files,
+  onStatus,
+}: {
+  previewKey: string;
+  files: Record<string, { code: string; readOnly?: boolean }>;
+  onStatus: (status: PreviewStatus, error: string | null) => void;
+}) {
+  const host = useRef<HTMLDivElement>(null);
+  const [snapshot] = useState(() => ({
+    ...files,
+    "/index.tsx": { code: buildRuntimeIndexTsx(previewKey), readOnly: true },
+  }));
+
+  return (
+    <div ref={host} className="atoms-sandpack-wrapper relative flex-1 min-h-0">
+      <SandpackProvider
+        template="react-ts"
+        theme="dark"
+        files={snapshot}
+        options={{ autorun: true, initMode: "immediate", bundlerTimeOut: 60_000 }}
+      >
+        <PreviewStatusBridge host={host} previewKey={previewKey} onStatus={onStatus} />
+        <SandpackLayout>
+          <SandpackPreview showOpenInCodeSandbox={false} showRefreshButton />
+        </SandpackLayout>
+      </SandpackProvider>
+    </div>
+  );
 }
 
 export function SandpackWorkspace({
@@ -257,21 +273,7 @@ export function SandpackWorkspace({
     }
   }, [editableFiles, selectedFile]);
 
-  const versionKey = `${projectId ?? "empty"}:${displayedVersion?.id ?? "none"}`;
-  const providerKey = `sp:${reloadNonce}`;
-
-  const initialFilesRef = useRef<{
-    key: string;
-    files: Record<string, { code: string; readOnly?: boolean }>;
-  } | null>(null);
-
-  // Only capture initial files once a real version with /App.tsx exists
-  if (
-    displayedVersion &&
-    (!initialFilesRef.current || initialFilesRef.current.key !== providerKey)
-  ) {
-    initialFilesRef.current = { key: providerKey, files: allFiles };
-  }
+  const previewKey = `${projectId}:${displayedVersion?.id}:${reloadNonce}`;
 
   const selectedCode =
     editableFiles[selectedFile] ?? FIXED_TEMPLATE_FILES[selectedFile] ?? "";
@@ -366,7 +368,7 @@ export function SandpackWorkspace({
 
       {/* Main workspace body */}
       <div className="relative flex-1 min-h-0 overflow-hidden">
-        {!displayedVersion ? (
+        {!displayedVersion && (
           <div className="flex h-full flex-col items-center justify-center p-8 text-center">
             <div className="max-w-md rounded-2xl border border-[#222d42] bg-[#101622] p-6">
               <Eye className="mx-auto mb-3 h-8 w-8 text-indigo-400" />
@@ -374,21 +376,22 @@ export function SandpackWorkspace({
                 实时浏览器预览区
               </h3>
               <p className="mt-2 text-xs leading-relaxed text-slate-400">
-                提交应用需求后，Agent 会在服务端通过工具调用生成并保存完整 React + TypeScript 代码，随后在左侧 Sandpack 浏览器沙箱中编译预览。
+                提交应用需求后，Agent 会在服务端通过工具调用生成并保存完整 React + TypeScript 代码，随后在右侧 Sandpack 浏览器沙箱中编译预览。
               </p>
             </div>
           </div>
-        ) : (
-          <>
-            {/* PREVIEW TAB (kept mounted when preview active, hidden cleanly when viewing code/versions) */}
-            <div
-              className={cn(
-                "flex h-full min-h-0 flex-col",
-                activeTab === "preview" ? "flex" : "hidden"
-              )}
-              data-testid="preview-panel"
-            >
-              {(previewStatus === "error" || previewStatus === "unreachable") && (
+        )}
+
+        {displayedVersion && (
+          <div
+            className={cn(
+              "h-full min-h-0 flex-col",
+              activeTab === "preview" ? "flex" : "hidden"
+            )}
+            data-testid="preview-panel"
+          >
+            {displayedVersion &&
+              (previewStatus === "error" || previewStatus === "unreachable") && (
                 <div
                   className="flex flex-wrap items-start justify-between gap-3 border-b border-red-500/35 bg-red-950/35 px-4 py-3 text-xs text-red-100"
                   data-testid="preview-error-banner"
@@ -442,37 +445,17 @@ export function SandpackWorkspace({
                 </div>
               )}
 
-              <div className="atoms-sandpack-wrapper relative flex-1 min-h-0">
-                <SandpackProvider
-                  key={providerKey}
-                  template="react-ts"
-                  theme="dark"
-                  files={initialFilesRef.current?.files ?? allFiles}
-                  options={{
-                    autorun: true,
-                    autoReload: true,
-                    recompileMode: "immediate",
-                    initMode: "immediate",
-                    bundlerTimeOut: 45000,
-                  }}
-                >
-                  <SandpackStatusBridge
-                    versionKey={versionKey}
-                    providerKey={providerKey}
-                    editableFiles={editableFiles}
-                    onStatus={onPreviewStatusChange}
-                  />
-                  <SandpackLayout>
-                    <SandpackPreview
-                      showOpenInCodeSandbox={false}
-                      showRefreshButton={true}
-                      showNavigator={false}
-                    />
-                  </SandpackLayout>
-                </SandpackProvider>
-              </div>
-            </div>
+            <SnapshotPreview
+              key={previewKey}
+              previewKey={previewKey}
+              files={allFiles}
+              onStatus={onPreviewStatusChange}
+            />
+          </div>
+        )}
 
+        {displayedVersion && (
+          <>
             {/* READ-ONLY CODE TAB */}
             {activeTab === "code" && (
               <div

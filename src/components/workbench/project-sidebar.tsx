@@ -3,6 +3,7 @@
 import React from "react";
 import {
   FolderKanban,
+  Loader2,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
@@ -16,6 +17,7 @@ import type { ProjectListItem, QuotaStatus } from "@/lib/types";
 interface ProjectSidebarProps {
   projects: ProjectListItem[];
   activeProjectId: string | null;
+  openingProjectId: string | null;
   collapsed: boolean;
   loading: boolean;
   quota: QuotaStatus;
@@ -28,6 +30,7 @@ interface ProjectSidebarProps {
 export function ProjectSidebar({
   projects,
   activeProjectId,
+  openingProjectId,
   collapsed,
   loading,
   quota,
@@ -69,6 +72,7 @@ export function ProjectSidebar({
               type="button"
               onClick={() => onSelectProject(p.id)}
               title={p.name}
+              aria-busy={p.id === openingProjectId}
               className={cn(
                 "flex h-9 w-9 items-center justify-center rounded-lg border text-xs font-semibold transition-colors cursor-pointer",
                 activeProjectId === p.id
@@ -76,7 +80,9 @@ export function ProjectSidebar({
                   : "border-transparent bg-[#131926] text-slate-400 hover:border-[#29354d] hover:text-slate-200"
               )}
             >
-              {p.name.slice(0, 1)}
+              {p.id === openingProjectId
+                ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                : p.name.slice(0, 1)}
             </button>
           ))}
         </div>
@@ -148,6 +154,7 @@ export function ProjectSidebar({
                 type="button"
                 data-testid={`project-item-${project.id}`}
                 onClick={() => onSelectProject(project.id)}
+                aria-busy={project.id === openingProjectId}
                 className={cn(
                   "group flex w-full flex-col items-start gap-1 rounded-xl border px-3 py-2.5 text-left transition-all cursor-pointer",
                   isActive
@@ -160,7 +167,9 @@ export function ProjectSidebar({
                     {project.name}
                   </span>
                   <span className="shrink-0 rounded bg-[#1a2234] px-1.5 py-0.5 text-[10px] text-slate-400">
-                    v{Math.max(1, project.version_count)}
+                    {project.id === openingProjectId
+                      ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      : `v${Math.max(1, project.version_count)}`}
                   </span>
                 </div>
                 <div className="flex w-full items-center justify-between text-[11px] text-slate-500">
