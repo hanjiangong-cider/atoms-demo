@@ -1,0 +1,74 @@
+@import "tailwindcss";
+
+:root {
+  --background: #090c12;
+  --foreground: #edf2f7;
+  --card: #10151f;
+  --card-foreground: #edf2f7;
+  --popover: #111824;
+  --popover-foreground: #edf2f7;
+  --primary: #6366f1;
+  --primary-foreground: #ffffff;
+  --secondary: #182030;
+  --secondary-foreground: #d8e1f0;
+  --muted: #141b27;
+  --muted-foreground: #8b99b0;
+  --accent: #1d2638;
+  --accent-foreground: #f8fafc;
+  --destructive: #ef4444;
+  --destructive-foreground: #ffffff;
+  --border: #222c3f;
+  --input: #1b2435;
+  --ring: #6366f1;
+  --radius: 0.625rem;
+}
+
+* {
+  border-color: var(--border);
+}
+
+html,
+body {
+  height: 100%;
+  background-color: var(--background);
+  color: var(--foreground);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Subtle dark scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.42);
+}
+
+/* Sandpack dark container sizing */
+.atoms-sandpack-wrapper,
+.atoms-sandpack-wrapper .sp-wrapper,
+.atoms-sandpack-wrapper .sp-layout,
+.atoms-sandpack-wrapper .sp-stack,
+.atoms-sandpack-wrapper .sp-preview-container,
+.atoms-sandpack-wrapper .sp-preview-iframe {
+  height: 100% !important;
+  min-height: 0 !important;
+}
+
+.atoms-sandpack-wrapper .sp-layout {
+  border: 0 !important;
+  border-radius: 0 !important;
+  background: #0b0f17 !important;
+}

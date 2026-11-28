@@ -1,0 +1,79 @@
+import { createServerClient } from "@supabase/ssr";
+import { createClient, type SupabaseClient, type User } from "@supabase/supabase-js";
+import { cookies } from "next/headers";
+import { supabaseServerFetch } from "@/lib/supabase/resilient-fetch";
+
+export function getSupabasePublicConfig() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  const key = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+  if (!url || !key) {
+    throw new Error(
+      "缺少 NEXT_PUBLIC_SUPABASE_URL 或 NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY 环境变量。"
+    );
+  }
+  return { url, key };
+}
+
+export async function createSupabaseServerClient(): Promise<SupabaseClient> {
+  const { url, key } = getSupabasePublicConfig();
+  const cookieStore = await cookies();
+
+  return createServerClient(url, key, {
+    global: {
+      fetch: supabaseServerFetch,
+    },
+    cookies: {
+      getAll() {
+        return cookieStore.getAll();
+      },
+      setAll(cookiesToSet) {
+        try {
+          cookiesToSet.forEach(({ name, value, options }) => {
+            cookieStore.set(name, value, options);
+          });
+        } catch {
+          // Server Component renders cannot set cookies directly; Route Handlers & middleware handle refresh.
+        }
+      },
+    },
+  });
+}
+
+/**
+ * Resolves the verified Supabase user from either Bearer token (for API clients / tests)
+ * or SSR session cookies (for browser workbench).
+ */
+export async function getAuthenticatedSupabase(request?: Request): Promise<{
+  supabase: SupabaseClient;
+  user: User | null;
+}> {
+  const authHeader = request?.headers.get("authorization");
+  if (authHeader && authHeader.toLowerCase().startsWith("bearer ")) {
+    const token = authHeader.slice(7).trim();
+    const { url, key } = getSupabasePublicConfig();
+    const supabase = createClient(url, key, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+      },
+      global: {
+        fetch: supabaseServerFetch,
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
+    });
+    const { data, error } = await supabase.auth.getUser(token);
+    if (error || !data.user) {
+      return { supabase, user: null };
+    }
+    return { supabase, user: data.user };
+  }
+
+  const supabase = await createSupabaseServerClient();
+  const { data, error } = await supabase.auth.getUser();
+  if (error || !data.user) {
+    return { supabase, user: null };
+  }
+  return { supabase, user: data.user };
+}

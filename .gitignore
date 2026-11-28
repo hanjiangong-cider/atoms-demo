@@ -13,6 +13,10 @@ out/
 dist/
 coverage/
 .vercel/
+playwright-report/
+test-results/
+tsconfig.tsbuildinfo
+next-env.d.ts
 
 # Local files
 .DS_Store
