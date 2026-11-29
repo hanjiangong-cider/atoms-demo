@@ -1,52 +1,67 @@
-# Atoms Demo — 中文对话式 React 应用生成工作台
+# Atoms Demo · 中文对话式 React 应用生成工作台
 
-基于 Next.js App Router、Vercel AI SDK、Sandpack 与 Supabase 构建的第一版中文 React 应用生成工作台，支持完整闭环：
+Atoms Demo 将中文需求转成可交互的 React 单页应用。用户可以试用、追加需求、查看代码和历史版本，并从任意快照恢复。第二阶段加入邮箱账号、访客原地升级和管理员后台。
 
-**访客进入 → 创建项目 → 描述需求 → 单 Agent 流式工具循环生成代码 → Sandpack 浏览器实时预览与交互 → 多轮追加修改 → 刷新/重开恢复 → 版本历史查看与回退 → 编译错误检测与一键修复。**
+- [公开 Demo · 第一阶段](https://atoms-demo-eta-virid.vercel.app)
+- [第二阶段 Vercel 预览 · 需要 Vercel 授权](https://atoms-demo-hdlwuvitn-cider5.vercel.app)
+- [功能演示与截图](./docs/DEMO.md) · [第一阶段开发计划](./DEVELOPMENT_PLAN.md)
 
-- **在线体验链接（Vercel）**：`https://atoms-demo-eta-virid.vercel.app`（独立预览部署：`https://atoms-demo-4fim7iqa3-cider5.vercel.app`）
-- **功能演示文档与截图**：[docs/DEMO.md](./docs/DEMO.md)
-- **开发计划基准**：[DEVELOPMENT_PLAN.md](./DEVELOPMENT_PLAN.md)
+第二阶段代码已实现并通过自动化复验，部署在受保护的预览环境。生产验收仍待完成，见[验证现状](#验证现状)。
 
-> **在线模型状态说明**：当前 Vercel 部署已连通 Supabase Anonymous Auth + Postgres + RLS 与 Sandpack 浏览器沙箱，但项目环境中尚未配置 `MODEL_BASE_URL` / `MODEL_API_KEY` / `MODEL_ID`。按开发计划 §5.2 约定，生产运行不提供静默模拟兜底；在 Vercel 环境变量补充支持流式工具调用的模型服务配置后，在线体验即可直接发起真实模型生成。
+## 1. 架构、技术选型与已实现功能
 
----
-
-## 1. 系统架构与复用组件
+### 系统架构
 
 ```text
-Next.js App Router 深色工作台（桌面三栏 / 窄屏标签切换）
-├── ProjectSidebar      左侧折叠项目栏、新建项目、今日额度（20次/日）与访客会话提示
-├── ChatPanel           @ai-sdk/react useChat 流式对话、3 个仅填入输入框的示例提示词、真实工具卡片与失败重试
-└── SandpackWorkspace   右侧「预览 / 代码（只读）/ 版本」三标签；独立显示保存状态与预览状态
+浏览器
+├── 工作台：项目列表 / 流式对话 / Sandpack 预览 / 只读代码 / 版本
+├── 账号界面：访客 / 邮箱注册与登录 / 验证 / 密码恢复
+└── 管理后台 /admin：用户查询 / 账号状态 / 审计
         │
         ▼
-Next.js 服务端 API（Node.js Runtime，聊天路由 maxDuration = 180s）
-├── GET/POST /api/projects                  项目列表与创建（自动生成初始模板 v1）
-├── GET      /api/projects/:id              恢复当前代码、对话（含工具记录）、版本摘要与超时任务回收
-├── POST     /api/projects/:id/chat         单 Agent 工具循环（最多 8 步、内部 120s 时限）
-│   ├── 内置网页开发规范                     src/lib/agent/web-dev-guide.md
-│   ├── read_project                        读取当前虚拟文件与规范约束
-│   ├── write_files                         路径/扩展名/12文件/128KB/外部包/URL导入/TypeScript AST 校验
-│   └── save_version                        事务提交不可变版本快照（单 run 最多一次）
-├── GET      /api/projects/:id/versions/:v  查看任意历史版本快照
-└── POST     /api/projects/:id/restore      基于历史快照生成新版本，保留完整历史
+Next.js App Router · Node.js
+├── 项目 API：列表、创建、详情、历史快照、恢复
+├── 生成 API：read_project → write_files → save_version
+├── 认证回调与恢复 API：验证会话、领取并消费恢复凭证
+└── 管理 API：服务端角色校验、停用/恢复、审计
         │
-        ▼
-Supabase Anonymous Auth + Postgres + RLS + 事务 RPC
-├── projects / versions / runs / messages / daily_generation_usage
-├── 四张核心表与额度表全部启用 RLS，撤销客户端直接写权限
-└── 全部写入经 SECURITY DEFINER 事务函数（锁项目行、幂等、单任务、版本冲突、原子日限额）
+        ├── OpenAI 兼容模型：Vercel AI SDK 流式工具调用
+        └── Supabase Auth + Postgres：会话、RLS、事务 RPC
+                └── Custom SMTP → Resend（邮件配置与投递验收见下文）
 ```
 
-### 复用组件清单
+模型输出只进入服务端虚拟文件流程。草稿按文件数、字节数、路径及 TypeScript 语法与导入规则校验。提交生成不可变快照，浏览器再通过 Sandpack iframe 编译并运行。保存状态和实际渲染状态分别展示。
 
-- **平台界面**：`next`、`react`、`tailwindcss`、`@radix-ui/react-tabs`、`@radix-ui/react-slot`、`class-variance-authority`、`lucide-react`（shadcn/ui 风格深色组件位于 `src/components/ui/`）。
-- **Agent 与流式协议**：`ai`（v6 `streamText`、`tool`、`stepCountIs`、`prepareStep`、`createUIMessageStream`）、`@ai-sdk/react`（`useChat`）、`@ai-sdk/openai-compatible`、`zod`。
-- **预览与校验**：`@codesandbox/sandpack-react`（浏览器端独立 iframe 沙箱，不向预览传递任何密钥或凭据）、`typescript` Compiler API（服务端语法与导入检查）。
-- **身份与持久化**：`@supabase/supabase-js`、`@supabase/ssr`（Supabase Anonymous Auth + Postgres + RLS）。
+### 技术选型
 
----
+| 层 | 技术 | 用途 |
+| --- | --- | --- |
+| 应用框架 | Next.js 16 App Router、React 19、TypeScript | 同一应用维护界面、认证回调和 Node.js 路由；服务端保管模型及管理凭据。 |
+| 界面 | Tailwind CSS 4、Radix UI、Lucide | 复用标签页、按钮和反馈状态，支持桌面与窄屏布局。 |
+| 模型与流式通信 | Vercel AI SDK 6、`@ai-sdk/react`、`@ai-sdk/openai-compatible`、Zod | 接入兼容模型，流式呈现消息和工具事件，校验工具与接口输入。 |
+| 执行隔离 | Sandpack、TypeScript Compiler API | 在服务端静态检查生成文件，在浏览器的独立 iframe 中编译执行。 |
+| 账号与数据 | Supabase Auth、`@supabase/ssr`、Postgres、RLS、事务 RPC | 管理匿名与邮箱会话，校验账号状态与资源归属，并在事务内维护任务、版本、配额和审计。 |
+| 邮件 | Supabase Custom SMTP、Resend | 由 Supabase 发起邮箱验证、重发及重置邮件，通过项目配置的 Resend 发件身份投递。 |
+| 验证与部署 | Vitest、Playwright、Vercel | 覆盖纯逻辑、真实 Supabase 集成、Chrome 浏览器回归以及预览部署。 |
+
+### 已实现功能
+
+- **生成工作台**：从中文需求生成 React + TypeScript 应用，可在浏览器预览和操作、继续修改、查看只读代码和真实工具调用。预览报错可携带诊断信息发起修复。
+- **项目与版本**：新建草稿在首次发送后创建项目，切换时显示加载状态并复用会话内缓存。对话和版本随项目持久化。恢复旧版会创建新版本并保留历史。
+- **生成约束**：单 Agent 最多 8 步，应用运行超时 120 秒，聊天路由配置为最长 180 秒。用请求 ID、基础版本、单项目运行约束、原子配额及事务保存控制重复提交和并发。
+- **用户账号**：保留匿名访客。支持邮箱与密码注册、邮箱验证与重发、登录、退出、密码恢复和跨浏览器访问账户项目。访客绑定新邮箱后保留 UID 与项目归属，邮箱冲突时提示登录已有账号。
+- **管理与审计**：`/admin` 支持分页、按邮箱搜索、查看验证状态与角色、停用和恢复普通账号，以及查看审计记录。角色与账号状态由服务端验证，项目 API 和数据库写入均执行账号状态及归属校验。
+- **恢复与同步**：密码恢复使用带有效期、绑定用户及 Supabase 会话的不透明凭证，数据库记录凭证状态并处理并发领取。管理员变更通过每用户租约协调外部 Auth 写入，并在数据库内同事务更新状态和审计。
+
+### 代码入口
+
+| 模块 | 位置 |
+| --- | --- |
+| 工作台、登录和管理界面 | [src/components](./src/components) |
+| 页面及 API | [src/app](./src/app) |
+| 流式工具、模板和文件校验 | [src/lib/agent](./src/lib/agent)、[src/lib/template](./src/lib/template)、[src/lib/validation](./src/lib/validation) |
+| 认证、管理与持久化 | [src/lib/auth](./src/lib/auth)、[src/lib/admin](./src/lib/admin)、[src/lib/db](./src/lib/db) |
+| 数据结构与验证 | [supabase/migrations](./supabase/migrations)、[tests](./tests) |
 
 ## 2. 环境变量配置
 
@@ -58,7 +73,8 @@ Supabase Anonymous Auth + Postgres + RLS + 事务 RPC
 | `NEXT_PUBLIC_SUPABASE_URL` | Supabase 项目 URL（如 `https://<ref>.supabase.co`） |
 | `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Supabase 公开 Publishable / Anon Key（配合 RLS 使用） |
 | `SUPABASE_SECRET_KEY` | 仅服务端使用的 Supabase Secret / Service Role 密钥（用于 `/admin` 与账号状态校验，绝不暴露至浏览器） |
-| `NEXT_PUBLIC_APP_URL` | 站点规范访问地址（如 `https://atoms-demo-eta-virid.vercel.app`），用于认证回调白名单 |
+| `NEXT_PUBLIC_APP_URL` | 站点规范访问地址，用于认证回调白名单 |
+| `ALLOWED_AUTH_ORIGINS` | 可选的精确来源列表，逗号分隔，例如经过授权的预览域名 |
 | `MODEL_BASE_URL` | OpenAI 兼容模型服务基础地址（需支持流式工具调用） |
 | `MODEL_API_KEY` | 服务端模型访问密钥（仅服务端读取，绝不下发至浏览器或 Sandpack） |
 | `MODEL_ID` | 模型 ID |
@@ -94,7 +110,7 @@ npm ci
 npm run db:migrate
 ```
 
-也可直接将上述三个迁移 SQL 按序粘贴至 Supabase SQL Editor 执行，并确保在 Supabase Authentication → Providers/Settings 中启用 **Email**（关闭自动确认 `mailer_autoconfirm=false`）、**Anonymous Sign-Ins** 与 **Manual Linking**（`security_manual_linking_enabled=true`，访客原地绑定邮箱所必需）。
+也可直接将上述四个迁移 SQL 按序粘贴至 Supabase SQL Editor 执行，并确保在 Supabase Authentication → Providers/Settings 中启用 **Email**（关闭自动确认 `mailer_autoconfirm=false`）、**Anonymous Sign-Ins** 与 **Manual Linking**（`security_manual_linking_enabled=true`，访客原地绑定邮箱所必需）。
 
 ### 3.2.1 认证邮件（Resend Custom SMTP）与允许回调地址配置
 
@@ -108,7 +124,7 @@ npm run auth:configure
 - **Custom SMTP（Resend）**：当提供 `RESEND_API_KEY` 与 `RESEND_FROM_EMAIL` 时，配置 Host `smtp.resend.com`、Port `465`、Username `resend`、Password `RESEND_API_KEY`、Sender `RESEND_FROM_EMAIL`；未提供时保留现有 SMTP 配置不覆盖。
 - **访客原地升级支持**：开启 `security_manual_linking_enabled = true`、`external_email_enabled = true`、`external_anonymous_users_enabled = true`、`mailer_autoconfirm = false`，并关闭 `mailer_secure_email_change_enabled = false`（避免 Supabase Auth 在匿名用户无旧邮箱时触发 `Email address "" is invalid` 的双确认已知问题）。
 - **严格的非通配回调地址白名单（`uri_allow_list`）**：仅为明确可信来源（`https://atoms-demo-eta-virid.vercel.app`、`NEXT_PUBLIC_APP_URL`、可选 `ALLOWED_AUTH_ORIGINS` 以及本地开发/测试固定端口 `http://localhost:3000`、`http://127.0.0.1:3000`、`http://127.0.0.1:3100`）配置精确回调路径 `/auth/callback` 与 `/auth/reset-password`（不再使用 `atoms-demo-*.vercel.app/**` 或 `/**` 通配符）。
-- 服务端 `/auth/callback` 同步校验明确来源白名单与精确内部路径，密码重置流程仅签发绑定用户 ID 的服务端签名 HttpOnly `atoms_recovery_session` Cookie 并一次性消费，拒绝 URL 参数伪造或普通登录会话直接重置。
+- 服务端 `/auth/callback` 同步校验明确来源白名单与精确内部路径，密码重置校验恢复回调后发放短期 HttpOnly Cookie。数据库保存凭证哈希、用户 ID、认证会话 ID 与消费状态。
 
 ### 3.2.2 首位管理员受控初始化
 
@@ -142,7 +158,7 @@ npm run start
 ### 3.4 定向测试（工具校验、Agent 夹具、Supabase 事务/RLS 与第二阶段认证/后台）
 
 ```bash
-# 运行全部 Vitest 定向测试（5 个套件 / 15 项测试：第一阶段 + 第二阶段）
+# 运行全部 Vitest 定向测试（6 个套件 / 28 项测试：第一阶段 + 第二阶段）
 npm test
 
 # 或分开执行：
@@ -150,7 +166,7 @@ npm run test:unit   # 工具校验 + Agent 循环夹具 + 认证回调白名单/
 npm run test:db     # 真实 Supabase 第一阶段事务/并发/幂等/隔离 + 第二阶段注册验证/重置/访客升级/停用恢复/RLS
 ```
 
-### 3.5 浏览器端到端验收测试（覆盖第一阶段 8 项回归 + 第二阶段全部验收）
+### 3.5 浏览器端到端回归测试
 
 端到端测试会自动拉起本地 OpenAI 兼容 SSE 模型夹具服务（`tests/helpers/fixture-model-server.mjs`）与已构建的 Next.js 服务（端口 `3100`），通过真实 Chrome 浏览器、真实 Supabase 后端与真实 Sandpack 沙箱运行：
 - `tests/e2e/workbench.spec.ts`：第一阶段 8 项验收 + 项目切换/缓存/延迟恢复回归
@@ -182,19 +198,28 @@ CAPTURE_DEMO=1 npm run test:e2e
 
 ---
 
+### 验证现状
+
+提交 `23bda51` 的独立复验通过了依赖安装、类型检查、生产构建、Vitest 28/28 和 Playwright 3/3。测试使用真实 Supabase、模型流夹具及 Sandpack。测试中的认证链接由 Supabase 生成，覆盖注册验证、密码恢复、访客升级提交、账号隔离和后台权限。公开 Demo 曾用真实模型验证生成和追加修改。
+
+第二阶段生产验收还有以下待办：
+
+- **真实邮件与首位管理员**：需要已验证的 Resend 发件地址、可访问的测试收件箱和指定的管理员账号。邮件送达及真实收件箱经 PKCE 回调的完整路径尚未验收。
+- **异常状态一致性**：密码更新结果不确定、消费确认写入失败，以及管理员认证更新超出租约有效期的故障场景仍需处理。公开 Demo 当前展示第一阶段，第二阶段可在受保护的预览中查看。
+
 ## 5. 已知限制与后续扩展方向
 
-### 第一版边界与已知限制
+### 已知限制
 
 - **生成应用范围**：仅限浏览器端 React + TypeScript + 普通 CSS 单页应用（最多 12 个可编辑文件、总大小不超过 128 KB），禁止安装第三方 npm 包、URL 外部导入或服务端代码执行。
-- **访客身份限制**：访客身份绑定当前浏览器存储，清除浏览器数据或更换设备后无法找回原项目（工作台侧边栏已明确提示）。
+- **访客身份限制**：访客升级为邮箱账号后可跨浏览器访问项目。仍为匿名时，清除浏览器会话或更换设备后无法恢复访问。
 - **生成应用内业务数据**：默认使用 React 组件状态保存，不自动为生成应用分配云端业务数据库或跨设备数据同步。
 - **Sandpack 外部依赖**：浏览器预览依赖外部 Sandpack 打包服务；若网络不可达，界面会明确显示「预览资源不可达」与重载入口，不会误报为就绪。
 - **暂未实现项**：多智能体协作、MCP 管理、动态 Skill 加载、手动代码编辑、代码打包导出及生成应用独立发布。
 
 ### 后续扩展方向
 
-1. **账号升级绑定**：支持访客一键绑定邮箱或 OAuth 账号，将匿名项目平滑迁移至持久化账号。
+1. **更多登录方式**：在已实现的邮箱绑定基础上扩展 OAuth。
 2. **代码编辑与导出**：在只读代码面板基础上增加受控手动编辑（走同一校验与版本快照链路）及 ZIP/GitHub 导出。
 3. **自托管 Sandpack Bundler**：消除对公共打包服务的网络依赖，提升国内访问稳定性与加载速度。
 4. **更细粒度的版本对比**：在版本面板提供相邻版本的行级 Diff 视图。
