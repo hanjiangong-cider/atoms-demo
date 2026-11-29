@@ -10,27 +10,57 @@ Atoms Demo 将中文需求转成可交互的 React 单页应用。用户可以�
 
 ## 1. 架构、技术选型与已实现功能
 
-### 系统架构
+### 第三方服务
 
-```text
-浏览器
-├── 工作台：项目列表 / 流式对话 / Sandpack 预览 / 只读代码 / 版本
-├── 账号界面：访客 / 邮箱注册与登录 / 验证 / 密码恢复
-└── 管理后台 /admin：用户查询 / 账号状态 / 审计
-        │
-        ▼
-Next.js App Router · Node.js
-├── 项目 API：列表、创建、详情、历史快照、恢复
-├── 生成 API：read_project → write_files → save_version
-├── 认证回调与恢复 API：验证会话、领取并消费恢复凭证
-└── 管理 API：服务端角色校验、停用/恢复、审计
-        │
-        ├── OpenAI 兼容模型：Vercel AI SDK 流式工具调用
-        └── Supabase Auth + Postgres：会话、RLS、事务 RPC
-                └── Custom SMTP → Resend（邮件配置与投递验收见下文）
+| 服务 | 项目中的用途 |
+| --- | --- |
+| **Vercel** | 托管生产和预览环境，运行 Next.js 页面、API 和流式生成请求。 |
+| **Supabase Auth** | 管理匿名访客、邮箱注册与登录、身份绑定、验证回调和用户会话。 |
+| **Supabase Postgres** | 保存项目、对话、版本、任务、配额、账号状态和审计记录，使用 RLS 与事务 RPC 约束访问及写入。 |
+| **DeepSeek API** | 当前生产环境的模型服务。Next.js 服务端通过 Vercel AI SDK 的 OpenAI 兼容适配器发起流式推理与工具调用，模型可通过环境变量切换。 |
+| **CodeSandbox Sandpack** | 为浏览器中的 iframe 提供打包和运行环境，根据已保存的文件快照编译 React 应用。 |
+| **Resend** | 作为 Supabase Auth 的自定义 SMTP 服务，投递邮箱验证和密码重置邮件。 |
+| **GitHub** | 托管源代码、迁移、测试和项目文档。 |
+
+### 项目架构图
+
+```mermaid
+flowchart TD
+    subgraph Browser["用户浏览器"]
+        UI["React 工作台 / 账号界面 / 管理后台"]
+        Preview["Sandpack iframe<br/>运行生成的 React 应用"]
+        UI -->|"传入已保存的文件快照"| Preview
+    end
+
+    subgraph Hosting["Vercel · Next.js App Router"]
+        API["项目、认证回调与管理 API"]
+        Agent["Vercel AI SDK · 单 Agent<br/>读取项目 → 校验草稿 → 提交版本"]
+    end
+
+    subgraph Backend["Supabase"]
+        Auth["Auth · 访客、邮箱身份与会话"]
+        DB[("Postgres · RLS / 事务 RPC<br/>项目、对话、版本、配额与审计")]
+    end
+
+    Model["DeepSeek API<br/>OpenAI 兼容模型接口"]
+    Bundler["CodeSandbox Sandpack 打包服务"]
+    Mail["Resend · Custom SMTP"]
+    Inbox["用户收件箱"]
+
+    UI <-->|"项目请求、会话与版本"| API
+    UI <-->|"中文需求与 SSE 事件"| Agent
+    UI <-->|"注册、登录与邮箱绑定"| Auth
+    API <-->|"验证身份及管理账号"| Auth
+    API <-->|"查询与事务写入"| DB
+    Agent <-->|"流式推理与工具调用"| Model
+    Agent <-->|"读取工程、提交快照"| DB
+    Preview <-->|"编译及运行所需资源"| Bundler
+    Auth -->|"认证邮件"| Mail
+    Mail -->|"投递验证或重置链接"| Inbox
+    Inbox -->|"点击链接进入认证回调"| API
 ```
 
-模型输出只进入服务端虚拟文件流程。草稿按文件数、字节数、路径及 TypeScript 语法与导入规则校验。提交生成不可变快照，浏览器再通过 Sandpack iframe 编译并运行。保存状态和实际渲染状态分别展示。
+生成代码先通过服务端校验并保存成不可变快照，再交给浏览器中的 Sandpack 编译运行。工作台分别显示保存和实际渲染状态。模型与管理员凭据保留在服务端。
 
 ### 技术选型
 
