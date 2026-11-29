@@ -3,7 +3,6 @@
 Atoms Demo 将中文需求转成可交互的 React 单页应用。用户可以试用、追加需求、查看代码和历史版本，并从任意快照恢复。第二阶段加入邮箱账号、访客原地升级和管理员后台。
 
 - [公开 Demo · 第二阶段生产环境](https://atoms-demo-eta-virid.vercel.app)
-- [第二阶段 Vercel 预览 · 需要 Vercel 授权](https://atoms-demo-hdlwuvitn-cider5.vercel.app)
 - [功能演示与截图](./docs/DEMO.md) · [第一阶段开发计划](./DEVELOPMENT_PLAN.md)
 
 第二阶段已上线。账号、后台和应用生成主流程通过了生产验证。
